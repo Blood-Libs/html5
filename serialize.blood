@@ -1,0 +1,236 @@
+/// WHATWG HTML5 §13.3 Serializer (`to_html`, `outer_html`, `inner_html`, `write_html`)
+/// with SIMD-accelerated text/attribute escaping and stack-safe iterative tree traversal.
+namespace html5
+
+/// Returns whether an HTML-namespace element serializes without a closing tag or children
+/// per WHATWG HTML §13.3.
+priv fn is_serial_void_html_tag(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed" | "frame"
+        | "hr" | "img" | "input" | "keygen" | "link" | "meta" | "param" | "source"
+        | "track" | "wbr" => true
+        _ => false
+    }
+}
+
+/// Returns whether text children of an HTML-namespace element are serialized unescaped
+/// per WHATWG HTML §13.3.
+priv fn is_serial_rawtext_html_tag(tag: str) -> bool {
+    match tag {
+        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext"
+        | "noscript" => true
+        _ => false
+    }
+}
+
+/// SIMD-accelerated WHATWG HTML5 text escaping: `&`, `<`, `>`, and U+00A0 (NBSP).
+priv fn escape_html_text_into(text: str, mut out: std.text.Builder) {
+    let bytes: [u8] = text
+    let n = bytes.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let p1 = std.bytes.find_byte3(bytes, pos, n, 38u8, 60u8, 62u8)
+        let stop = std.bytes.find_byte(bytes, pos, p1, 0xC2u8)
+        if stop > pos {
+            out.push_str_range(text, pos, stop - pos)
+        }
+        if stop >= n {
+            break
+        }
+        let b = bytes[stop]
+        if b == 38u8 {
+            out.push_str("&amp;")
+            pos = stop + 1u64
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+            pos = stop + 1u64
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+            pos = stop + 1u64
+        } else if b == 0xC2u8 && stop + 1u64 < n && bytes[stop + 1u64] == 0xA0u8 {
+            out.push_str("&nbsp;")
+            pos = stop + 2u64
+        } else {
+            // 0xC2 lead byte of a non-NBSP 2-byte UTF-8 sequence (e.g. U+00A1..U+00BF).
+            let end_char = if stop + 2u64 <= n { stop + 2u64 } else { n }
+            out.push_str_range(text, stop, end_char - stop)
+            pos = end_char
+        }
+    }
+}
+
+/// SIMD-accelerated WHATWG HTML5 attribute-value escaping: `&`, `"`, and U+00A0 (NBSP).
+priv fn escape_html_attr_into(val: str, mut out: std.text.Builder) {
+    let bytes: [u8] = val
+    let n = bytes.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let stop = std.bytes.find_byte3(bytes, pos, n, 38u8, 34u8, 0xC2u8)
+        if stop > pos {
+            out.push_str_range(val, pos, stop - pos)
+        }
+        if stop >= n {
+            break
+        }
+        let b = bytes[stop]
+        if b == 38u8 {
+            out.push_str("&amp;")
+            pos = stop + 1u64
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+            pos = stop + 1u64
+        } else if b == 0xC2u8 && stop + 1u64 < n && bytes[stop + 1u64] == 0xA0u8 {
+            out.push_str("&nbsp;")
+            pos = stop + 2u64
+        } else {
+            let end_char = if stop + 2u64 <= n { stop + 2u64 } else { n }
+            out.push_str_range(val, stop, end_char - stop)
+            pos = end_char
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SerFrame {
+    priv id: NodeId
+    priv is_close: bool
+    priv raw_text: bool
+}
+
+/// Serializes `id` (or only its children when `include_self == false`) into `out` per WHATWG §13.3.
+pub fn write_html(doc: Document, id: NodeId, include_self: bool, mut out: std.text.Builder) {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return
+    }
+    let stack: Vec<SerFrame> = Vec.with_capacity<SerFrame>(32u64)
+
+    if include_self {
+        let parent_raw = if doc.parent(id) is .Some(pid) {
+            match doc.nodes[pid.id.to_u64()].data {
+                .Element { ns: .Html, tag, .. } => is_serial_rawtext_html_tag(tag)
+                _ => false
+            }
+        } else {
+            false
+        }
+        stack.push(SerFrame { id, is_close: false, raw_text: parent_raw })
+    } else {
+        let self_raw = match doc.nodes[idx].data {
+            .Element { ns: .Html, tag, .. } => is_serial_rawtext_html_tag(tag)
+            _ => false
+        }
+        let cur = doc.nodes[idx].last_child
+        while cur is .Some(cid) {
+            stack.push(SerFrame { id: cid, is_close: false, raw_text: self_raw })
+            cur = doc.nodes[cid.id.to_u64()].prev_sibling
+        }
+    }
+
+    while stack.try_pop() is .Some(frame) {
+        let fidx = frame.id.id.to_u64()
+        if fidx >= doc.nodes.len() {
+            continue
+        }
+        if frame.is_close {
+            match doc.nodes[fidx].data {
+                .Element { tag, .. } => {
+                    out.push_str("</")
+                    out.push_str(tag)
+                    out.push_byte(62u8)
+                }
+                _ => ()
+            }
+            continue
+        }
+
+        match doc.nodes[fidx].data {
+            .Document => {
+                let cur = doc.nodes[fidx].last_child
+                while cur is .Some(cid) {
+                    stack.push(SerFrame { id: cid, is_close: false, raw_text: false })
+                    cur = doc.nodes[cid.id.to_u64()].prev_sibling
+                }
+            }
+            .Doctype { name, .. } => {
+                out.push_str("<!DOCTYPE ")
+                out.push_str(name)
+                out.push_byte(62u8)
+            }
+            .Comment { text } => {
+                out.push_str("<!--")
+                out.push_str(text)
+                out.push_str("-->")
+            }
+            .Text { text } => {
+                if frame.raw_text {
+                    out.push_str(text)
+                } else {
+                    escape_html_text_into(text, mut out)
+                }
+            }
+            .Element { ns, tag, attr_start, attr_len } => {
+                out.push_byte(60u8)
+                out.push_str(tag)
+                let s = attr_start.to_u64()
+                let e = s + attr_len.to_u64()
+                let ai = s
+                while ai < e && ai < doc.attrs.len() {
+                    out.push_byte(32u8)
+                    out.push_str(doc.attrs[ai].name)
+                    out.push_str("=\"")
+                    escape_html_attr_into(doc.attrs[ai].value, mut out)
+                    out.push_byte(34u8)
+                    ai += 1u64
+                }
+                out.push_byte(62u8)
+                let is_void = ns == .Html && is_serial_void_html_tag(tag)
+                if !is_void {
+                    stack.push(SerFrame { id: frame.id, is_close: true, raw_text: false })
+                    let child_raw = ns == .Html && is_serial_rawtext_html_tag(tag)
+                    let cur = doc.nodes[fidx].last_child
+                    while cur is .Some(cid) {
+                        stack.push(SerFrame { id: cid, is_close: false, raw_text: child_raw })
+                        cur = doc.nodes[cid.id.to_u64()].prev_sibling
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Serializes the entire `Document` to HTML5 markup per WHATWG §13.3.
+pub fn to_html(doc: Document) -> str {
+    let out = std.text.Builder.with_capacity(doc.nodes.len() * 16u64)
+    write_html(doc, doc.root(), false, mut out)
+    out.finish()
+}
+
+/// Serializes `id` including its own start/end tags (`outerHTML`).
+pub fn outer_html(doc: Document, id: NodeId) -> str {
+    let out = std.text.Builder.with_capacity(64u64)
+    write_html(doc, id, true, mut out)
+    out.finish()
+}
+
+/// Serializes only the children of `id` (`innerHTML`).
+pub fn inner_html(doc: Document, id: NodeId) -> str {
+    let out = std.text.Builder.with_capacity(64u64)
+    write_html(doc, id, false, mut out)
+    out.finish()
+}
+
+/// Convenience method: serializes the full document (`to_html`).
+pub fn Document.to_html(doc: Document) -> str {
+    to_html(doc)
+}
+
+/// Convenience method: serializes `id` with its own tags (`outerHTML`).
+pub fn Document.outer_html(doc: Document, id: NodeId) -> str {
+    outer_html(doc, id)
+}
+
+/// Convenience method: serializes only the children of `id` (`innerHTML`).
+pub fn Document.inner_html(doc: Document, id: NodeId) -> str {
+    inner_html(doc, id)
+}

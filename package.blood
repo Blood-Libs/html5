@@ -1,0 +1,8 @@
+/// Pure Blood WHATWG HTML5 Tokenizer, Tree Builder, Flat-Arena DOM, Serializer & CSS Selector Engine.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "html5"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

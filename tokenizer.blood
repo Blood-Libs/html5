@@ -1,0 +1,1421 @@
+/// WHATWG HTML5 §13.2.5 Tokenizer with SIMD fast-scan loops (`std.bytes.find_byte*`),
+/// zero-copy fast-path slicing for plain text and lowercase tag/attribute names,
+/// complete RCDATA/RAWTEXT/ScriptData (escaped & double-escaped)/PLAINTEXT/CDATA/Comment/DOCTYPE
+/// state machine, and full 2,231-entry named + numeric character reference decoding.
+namespace html5
+
+/// External tokenizer states controlled by the tree builder (WHATWG §13.2.5).
+@derive(Copy, Eq, Show)
+pub enum TokenizerState {
+    Data
+    Rcdata
+    Rawtext
+    ScriptData
+    Plaintext
+}
+
+/// Parsed DOCTYPE token payload.
+@derive(Eq, Show)
+pub struct DoctypeToken {
+    pub name: Option<str>
+    pub public_id: Option<str>
+    pub system_id: Option<str>
+    pub force_quirks: bool
+}
+
+/// Parsed start-tag or end-tag token payload.
+@derive(Eq, Show)
+pub struct TagToken {
+    pub name: str
+    pub self_closing: bool
+    pub attrs: Vec<Attr>
+    pub had_duplicate_attrs: bool
+}
+
+/// Token emitted by the HTML5 tokenizer.
+@derive(Eq, Show)
+pub enum Token {
+    Doctype(DoctypeToken)
+    StartTag(TagToken)
+    EndTag(TagToken)
+    Comment(str)
+    Characters(str)
+    NullChar
+    Eof
+}
+
+/// Pull-based WHATWG HTML5 tokenizer.
+pub struct Tokenizer {
+    priv input: str
+    priv pos: u64
+    priv state: TokenizerState
+    priv last_start_tag: str
+    priv in_foreign: bool
+    priv collect_errors: bool
+    pub errors: Vec<str>
+    priv pending: Option<Token>
+}
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// WHATWG §13.2.3.5 input stream newline normalization (`\r\n` and `\r` -> `\n`)
+/// with a SIMD zero-copy fast path when no `\r` byte is present.
+priv fn preprocess_input(input: str) -> str {
+    let bytes: [u8] = input
+    let n = bytes.len
+    let first_cr = std.bytes.find_byte(bytes, 0u64, n, 13u8)
+    if first_cr == n {
+        return input.clone()
+    }
+    let out = std.text.Builder.with_capacity(n)
+    let pos: u64 = 0u64
+    let cr = first_cr
+    while pos < n {
+        if cr > pos {
+            out.push_str_range(input, pos, cr - pos)
+        }
+        if cr >= n {
+            break
+        }
+        out.push_byte(10u8)
+        if cr + 1u64 < n && bytes[cr + 1u64] == 10u8 {
+            pos = cr + 2u64
+        } else {
+            pos = cr + 1u64
+        }
+        cr = std.bytes.find_byte(bytes, pos, n, 13u8)
+    }
+    out.finish()
+}
+
+/// Creates a new tokenizer over `input`.
+pub fn Tokenizer.new(input: str) -> Tokenizer {
+    Tokenizer {
+        input: preprocess_input(input)
+        pos: 0u64
+        state: .Data
+        last_start_tag: ""
+        in_foreign: false
+        collect_errors: false
+        errors: []
+        pending: .None
+    }
+}
+
+/// Creates a new tokenizer with optional parse-error recording.
+pub fn Tokenizer.with_options(input: str, collect_errors: bool) -> Tokenizer {
+    Tokenizer {
+        input: preprocess_input(input)
+        pos: 0u64
+        state: .Data
+        last_start_tag: ""
+        in_foreign: false
+        collect_errors
+        errors: []
+        pending: .None
+    }
+}
+
+/// Switches the tokenizer state (used by the tree builder for RCDATA/RAWTEXT/ScriptData/Plaintext).
+pub fn Tokenizer.set_state(mut tok: Tokenizer, state: TokenizerState) {
+    tok.state = state
+}
+
+/// Returns the current external tokenizer state.
+pub fn Tokenizer.state(tok: Tokenizer) -> TokenizerState {
+    tok.state
+}
+
+/// Updates whether the adjusted current node is in a foreign namespace (enables `<![CDATA[...]]>`).
+pub fn Tokenizer.set_in_foreign_content(mut tok: Tokenizer, foreign: bool) {
+    tok.in_foreign = foreign
+}
+
+/// Sets the appropriate end-tag name for RCDATA/RAWTEXT/ScriptData states (used by fragment parsing).
+pub fn Tokenizer.set_last_start_tag(mut tok: Tokenizer, name: str) {
+    tok.last_start_tag = ascii_to_lower(name)
+}
+
+/// Tokenizes the entire `html` string in `Data` state and returns all tokens up to (excluding) `Eof`.
+pub fn tokenize(html: str) -> Vec<Token> {
+    let tok = Tokenizer.new(html)
+    let out: Vec<Token> = Vec.with_capacity<Token>(32u64)
+    while true {
+        let t = tok.next_token()
+        if t is .Eof {
+            break
+        }
+        out.push(move t)
+    }
+    out
+}
+
+priv fn tok_error(mut tok: Tokenizer, msg: str) {
+    if tok.collect_errors {
+        tok.errors.push(msg.clone())
+    }
+}
+
+/// Checks if `bytes[at..]` starts ASCII case-insensitively with lowercase ASCII `kw`.
+priv fn matches_ascii_ci(bytes: [u8], at: u64, kw_lower: str) -> bool {
+    let kb: [u8] = kw_lower
+    if at + kb.len > bytes.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < kb.len {
+        if ascii_lower_byte(bytes[at + i]) != kb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Checks if `bytes[at..]` starts with exact ASCII `lit`.
+priv fn matches_ascii_exact(bytes: [u8], at: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if at + lb.len > bytes.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if bytes[at + i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Checks if an appropriate end tag matching `last_start_tag` begins at `slash_pos` (where `bytes[slash_pos] == '/'`).
+/// Returns the byte offset immediately after the matched tag name if it matches and is followed by
+/// HTML whitespace, `'/'`, or `'>'`; otherwise returns `0u64`.
+priv fn match_appropriate_end_tag(bytes: [u8], slash_pos: u64, target_lower: str) -> u64 {
+    let tb: [u8] = target_lower
+    let tlen = tb.len
+    if tlen == 0u64 {
+        return 0u64
+    }
+    let name_start = slash_pos + 1u64
+    let name_end = name_start + tlen
+    if name_end >= bytes.len {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < tlen {
+        if ascii_lower_byte(bytes[name_start + i]) != tb[i] {
+            return 0u64
+        }
+        i += 1u64
+    }
+    let next_b = bytes[name_end]
+    if is_html_ws(next_b) || next_b == 47u8 || next_b == 62u8 {
+        name_end
+    } else {
+        0u64
+    }
+}
+
+/// Checks if `bytes[at..]` is `"script"` (ASCII CI) followed by HTML whitespace, `'/'`, or `'>'`.
+priv fn match_script_keyword_boundary(bytes: [u8], at: u64) -> bool {
+    if !matches_ascii_ci(bytes, at, "script") {
+        return false
+    }
+    let after = at + 6u64
+    if after >= bytes.len {
+        return false
+    }
+    let b = bytes[after]
+    is_html_ws(b) || b == 47u8 || b == 62u8
+}
+
+/// Appends a character reference decoded at `amp_pos` into `out`, returning the new byte position.
+priv fn append_char_ref(
+    mut tok: Tokenizer,
+    amp_pos: u64,
+    in_attribute: bool,
+    mut out: std.text.Builder
+) -> u64 {
+    let bytes: [u8] = tok.input
+    if decode_char_ref(bytes, amp_pos, in_attribute) is .Some(m) {
+        if m.had_error {
+            tok_error(mut tok, "malformed character reference")
+        }
+        let _ = out.push_scalar(m.cp1)
+        if m.cp2 != 0u32 {
+            let _ = out.push_scalar(m.cp2)
+        }
+        amp_pos + 1u64 + m.consumed
+    } else {
+        out.push_byte(38u8)
+        amp_pos + 1u64
+    }
+}
+
+/// Extracts `input[start..end]` lowercasing ASCII A-Z and replacing NUL with U+FFFD,
+/// with a zero-copy fast path when the span contains neither uppercase ASCII nor NUL.
+priv fn extract_lower_no_nul(input: str, start: u64, end: u64, has_upper: bool, has_nul: bool) -> str {
+    if !has_upper && !has_nul {
+        return input[start..end].clone()
+    }
+    let bytes: [u8] = input
+    let out = std.text.Builder.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = bytes[i]
+        if b == 0u8 {
+            let _ = out.push_scalar(0xFFFDu32)
+            i += 1u64
+        } else if b >= 65u8 && b <= 90u8 {
+            out.push_byte((b + 32u8) & 127u8)
+            i += 1u64
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let run_start = i
+            while i < end && bytes[i] >= 128u8 {
+                i += 1u64
+            }
+            out.push_str_range(input, run_start, i - run_start)
+        }
+    }
+    out.finish()
+}
+
+/// Parses a quoted attribute value starting immediately after the opening quote (`quote_byte`).
+/// Returns `.Some(value)` on closing quote, or `.None` on EOF (incomplete tag discarded).
+priv fn parse_quoted_attr_value(mut tok: Tokenizer, quote_byte: u8) -> Option<str> {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let start = tok.pos
+    let first_stop = std.bytes.find_byte3(bytes, start, n, quote_byte, 38u8, 0u8)
+    if first_stop < n && bytes[first_stop] == quote_byte {
+        // Fast path: no `&` and no NUL inside attribute value!
+        tok.pos = first_stop + 1u64
+        return .Some(tok.input[start..first_stop].clone())
+    }
+    if first_stop >= n {
+        tok.pos = n
+        tok_error(mut tok, "eof in attribute value")
+        return .None
+    }
+    let out = std.text.Builder.with_capacity(32u64)
+    let p = start
+    let stop = first_stop
+    while p < n {
+        if stop > p {
+            out.push_str_range(tok.input, p, stop - p)
+        }
+        if stop >= n {
+            tok.pos = n
+            tok_error(mut tok, "eof in attribute value")
+            return .None
+        }
+        let b = bytes[stop]
+        if b == quote_byte {
+            tok.pos = stop + 1u64
+            return .Some(out.finish())
+        } else if b == 38u8 {
+            p = append_char_ref(mut tok, stop, true, mut out)
+        } else {
+            // b == 0x00
+            tok_error(mut tok, "unexpected null character in attribute value")
+            let _ = out.push_scalar(0xFFFDu32)
+            p = stop + 1u64
+        }
+        stop = std.bytes.find_byte3(bytes, p, n, quote_byte, 38u8, 0u8)
+    }
+    tok.pos = n
+    tok_error(mut tok, "eof in attribute value")
+    .None
+}
+
+/// Parses an unquoted attribute value. Returns `.Some(value)` or `.None` on EOF.
+priv fn parse_unquoted_attr_value(mut tok: Tokenizer) -> Option<str> {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let out = std.text.Builder.new()
+    let p = tok.pos
+    let run_start = p
+    while p < n {
+        let b = bytes[p]
+        if is_html_ws(b) || b == 62u8 {
+            if p > run_start {
+                out.push_str_range(tok.input, run_start, p - run_start)
+            }
+            tok.pos = p
+            return .Some(out.finish())
+        } else if b == 38u8 {
+            if p > run_start {
+                out.push_str_range(tok.input, run_start, p - run_start)
+            }
+            p = append_char_ref(mut tok, p, true, mut out)
+            run_start = p
+        } else if b == 0u8 {
+            if p > run_start {
+                out.push_str_range(tok.input, run_start, p - run_start)
+            }
+            tok_error(mut tok, "unexpected null character in unquoted attribute value")
+            let _ = out.push_scalar(0xFFFDu32)
+            p += 1u64
+            run_start = p
+        } else {
+            if b == 34u8 || b == 39u8 || b == 60u8 || b == 61u8 || b == 96u8 {
+                tok_error(mut tok, "unexpected character in unquoted attribute value")
+            }
+            p += 1u64
+        }
+    }
+    tok.pos = n
+    tok_error(mut tok, "eof in unquoted attribute value")
+    .None
+}
+
+/// Appends an attribute to `attrs` if its name is not already present (first attribute wins).
+priv fn push_attr_dedup(
+    mut attrs: Vec<Attr>,
+    move name: str,
+    move value: str
+) -> bool {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    attrs.push(Attr { name: move name, value: move value })
+    false
+}
+
+/// Parses a start tag or end tag beginning with the first letter of the tag name at `tok.pos`.
+priv fn parse_tag(mut tok: Tokenizer, is_end: bool) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let name_start = tok.pos
+    let p = name_start
+    let has_upper = false
+    let has_nul = false
+    while p < n {
+        let b = bytes[p]
+        if is_html_ws(b) || b == 47u8 || b == 62u8 {
+            break
+        }
+        if is_ascii_upper(b) {
+            has_upper = true
+        } else if b == 0u8 {
+            has_nul = true
+            tok_error(mut tok, "unexpected null character in tag name")
+        }
+        p += 1u64
+    }
+    if p >= n {
+        tok.pos = n
+        tok_error(mut tok, "eof in tag name")
+        return .Eof
+    }
+    let tag_name = extract_lower_no_nul(tok.input, name_start, p, has_upper, has_nul)
+    tok.pos = p
+    finish_tag_attrs(mut tok, move tag_name, is_end)
+}
+
+/// Finishes consuming attributes and closing `>` / `/>` after a tag name has been parsed.
+priv fn finish_tag_attrs(mut tok: Tokenizer, move tag_name: str, is_end: bool) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let attrs: Vec<Attr> = []
+    let self_closing = false
+    let had_dup = false
+
+    while tok.pos < n {
+        // BeforeAttributeName: skip whitespace
+        while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+            tok.pos += 1u64
+        }
+        if tok.pos >= n {
+            tok_error(mut tok, "eof in tag")
+            return .Eof
+        }
+        let b = bytes[tok.pos]
+        if b == 62u8 {
+            tok.pos += 1u64
+            if !is_end {
+                tok.last_start_tag = tag_name.clone()
+                return .StartTag(TagToken {
+                    name: move tag_name
+                    self_closing
+                    attrs: move attrs
+                    had_duplicate_attrs: had_dup
+                })
+            }
+            if !attrs.is_empty() {
+                tok_error(mut tok, "end tag with attributes")
+            }
+            if self_closing {
+                tok_error(mut tok, "end tag with trailing solidus")
+            }
+            return .EndTag(TagToken {
+                name: move tag_name
+                self_closing: false
+                attrs: []
+                had_duplicate_attrs: false
+            })
+        }
+        if b == 47u8 {
+            tok.pos += 1u64
+            if tok.pos >= n {
+                tok_error(mut tok, "eof in self-closing tag")
+                return .Eof
+            }
+            if bytes[tok.pos] == 62u8 {
+                self_closing = true
+                tok.pos += 1u64
+                if !is_end {
+                    tok.last_start_tag = tag_name.clone()
+                    return .StartTag(TagToken {
+                        name: move tag_name
+                        self_closing: true
+                        attrs: move attrs
+                        had_duplicate_attrs: had_dup
+                    })
+                }
+                tok_error(mut tok, "end tag with trailing solidus")
+                return .EndTag(TagToken {
+                    name: move tag_name
+                    self_closing: false
+                    attrs: []
+                    had_duplicate_attrs: false
+                })
+            }
+            tok_error(mut tok, "unexpected solidus in tag")
+            continue
+        }
+
+        // AttributeName state (first char may be '=' per WHATWG §13.2.5.32)
+        let a_start = tok.pos
+        let a_upper = false
+        let a_nul = false
+        if b == 61u8 {
+            tok_error(mut tok, "unexpected equals sign before attribute name")
+            tok.pos += 1u64
+        }
+        while tok.pos < n {
+            let ab = bytes[tok.pos]
+            if is_html_ws(ab) || ab == 47u8 || ab == 62u8 || ab == 61u8 {
+                break
+            }
+            if is_ascii_upper(ab) {
+                a_upper = true
+            } else if ab == 0u8 {
+                a_nul = true
+                tok_error(mut tok, "unexpected null character in attribute name")
+            } else if ab == 34u8 || ab == 39u8 || ab == 60u8 {
+                tok_error(mut tok, "unexpected character in attribute name")
+            }
+            tok.pos += 1u64
+        }
+        let a_end = tok.pos
+        if a_end >= n {
+            tok_error(mut tok, "eof in attribute name")
+            return .Eof
+        }
+        let attr_name = extract_lower_no_nul(tok.input, a_start, a_end, a_upper, a_nul)
+
+        // AfterAttributeName: skip whitespace
+        while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+            tok.pos += 1u64
+        }
+        if tok.pos >= n {
+            tok_error(mut tok, "eof after attribute name")
+            return .Eof
+        }
+
+        if bytes[tok.pos] != 61u8 {
+            if !is_end {
+                let dup = push_attr_dedup(mut attrs, move attr_name, "")
+                if dup {
+                    had_dup = true
+                    tok_error(mut tok, "duplicate attribute")
+                }
+            }
+            continue
+        }
+
+        // Consume '=' and skip whitespace (BeforeAttributeValue)
+        tok.pos += 1u64
+        while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+            tok.pos += 1u64
+        }
+        if tok.pos >= n {
+            tok_error(mut tok, "eof before attribute value")
+            return .Eof
+        }
+        let vb = bytes[tok.pos]
+        if vb == 62u8 {
+            // Missing attribute value
+            tok_error(mut tok, "missing attribute value")
+            if !is_end {
+                let dup = push_attr_dedup(mut attrs, move attr_name, "")
+                if dup {
+                    had_dup = true
+                }
+            }
+            continue
+        }
+        let val_opt: Option<str> = if vb == 34u8 {
+            tok.pos += 1u64
+            let res = parse_quoted_attr_value(mut tok, 34u8)
+            if tok.pos < n {
+                let after_q = bytes[tok.pos]
+                if !is_html_ws(after_q) && after_q != 47u8 && after_q != 62u8 {
+                    tok_error(mut tok, "missing whitespace between attributes")
+                }
+            }
+            move res
+        } else if vb == 39u8 {
+            tok.pos += 1u64
+            let res = parse_quoted_attr_value(mut tok, 39u8)
+            if tok.pos < n {
+                let after_q = bytes[tok.pos]
+                if !is_html_ws(after_q) && after_q != 47u8 && after_q != 62u8 {
+                    tok_error(mut tok, "missing whitespace between attributes")
+                }
+            }
+            move res
+        } else {
+            parse_unquoted_attr_value(mut tok)
+        }
+        let .Some(attr_val) = move val_opt else {
+            return .Eof
+        }
+        if !is_end {
+            let dup = push_attr_dedup(mut attrs, move attr_name, move attr_val)
+            if dup {
+                had_dup = true
+                tok_error(mut tok, "duplicate attribute")
+            }
+        }
+    }
+
+    tok_error(mut tok, "eof in tag")
+    .Eof
+}
+
+/// Parses a bogus comment from `tok.pos` up to `>` (consumed) or EOF, replacing NUL with U+FFFD.
+priv fn parse_bogus_comment(mut tok: Tokenizer) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let start = tok.pos
+    let first_stop = std.bytes.find_byte2(bytes, start, n, 62u8, 0u8)
+    if first_stop == n {
+        tok.pos = n
+        return .Comment(tok.input[start..n].clone())
+    }
+    if bytes[first_stop] == 62u8 {
+        tok.pos = first_stop + 1u64
+        return .Comment(tok.input[start..first_stop].clone())
+    }
+    let out = std.text.Builder.with_capacity(32u64)
+    let p = start
+    let stop = first_stop
+    while p < n {
+        if stop > p {
+            out.push_str_range(tok.input, p, stop - p)
+        }
+        if stop >= n {
+            tok.pos = n
+            break
+        }
+        if bytes[stop] == 62u8 {
+            tok.pos = stop + 1u64
+            break
+        }
+        let _ = out.push_scalar(0xFFFDu32)
+        p = stop + 1u64
+        stop = std.bytes.find_byte2(bytes, p, n, 62u8, 0u8)
+    }
+    .Comment(out.finish())
+}
+
+/// Parses a WHATWG HTML5 comment starting right after `<!--`.
+priv fn parse_comment(mut tok: Tokenizer) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    // CommentStart
+    if tok.pos >= n {
+        tok_error(mut tok, "eof in comment")
+        return .Comment("")
+    }
+    if bytes[tok.pos] == 62u8 {
+        tok.pos += 1u64
+        tok_error(mut tok, "abrupt closing of empty comment")
+        return .Comment("")
+    }
+    let out = std.text.Builder.new()
+    // CommentStartDash: if starts with '-'
+    let state: u8 = if bytes[tok.pos] == 45u8 {
+        tok.pos += 1u64
+        if tok.pos >= n {
+            tok_error(mut tok, "eof in comment")
+            return .Comment("")
+        }
+        if bytes[tok.pos] == 62u8 {
+            tok.pos += 1u64
+            tok_error(mut tok, "abrupt closing of empty comment")
+            return .Comment("")
+        }
+        if bytes[tok.pos] == 45u8 {
+            tok.pos += 1u64
+            2u8 // CommentEnd
+        } else {
+            out.push_byte(45u8)
+            0u8 // Comment (reconsume current byte)
+        }
+    } else {
+        0u8 // Comment
+    }
+
+    // state: 0 = Comment, 1 = CommentEndDash, 2 = CommentEnd, 3 = CommentEndBang
+    while tok.pos < n {
+        if state == 0u8 {
+            let stop = std.bytes.find_byte2(bytes, tok.pos, n, 45u8, 0u8)
+            if stop > tok.pos {
+                out.push_str_range(tok.input, tok.pos, stop - tok.pos)
+            }
+            if stop >= n {
+                tok.pos = n
+                tok_error(mut tok, "eof in comment")
+                return .Comment(out.finish())
+            }
+            if bytes[stop] == 45u8 {
+                tok.pos = stop + 1u64
+                state = 1u8
+            } else {
+                tok_error(mut tok, "unexpected null in comment")
+                let _ = out.push_scalar(0xFFFDu32)
+                tok.pos = stop + 1u64
+            }
+        } else if state == 1u8 {
+            // CommentEndDash
+            let b = bytes[tok.pos]
+            if b == 45u8 {
+                tok.pos += 1u64
+                state = 2u8
+            } else {
+                out.push_byte(45u8)
+                state = 0u8
+            }
+        } else if state == 2u8 {
+            // CommentEnd
+            let b = bytes[tok.pos]
+            if b == 62u8 {
+                tok.pos += 1u64
+                return .Comment(out.finish())
+            } else if b == 33u8 {
+                tok.pos += 1u64
+                state = 3u8
+            } else if b == 45u8 {
+                out.push_byte(45u8)
+                tok.pos += 1u64
+            } else {
+                out.push_str("--")
+                state = 0u8
+            }
+        } else {
+            // CommentEndBang
+            let b = bytes[tok.pos]
+            if b == 62u8 {
+                tok.pos += 1u64
+                tok_error(mut tok, "incorrectly closed comment")
+                return .Comment(out.finish())
+            } else if b == 45u8 {
+                out.push_str("--!")
+                tok.pos += 1u64
+                state = 1u8
+            } else {
+                out.push_str("--!")
+                state = 0u8
+            }
+        }
+    }
+    tok_error(mut tok, "eof in comment")
+    .Comment(out.finish())
+}
+
+/// Parses a quoted DOCTYPE public/system identifier after the opening quote.
+/// Returns `(Option<str>, hit_eof)`.
+priv fn parse_doctype_quoted_id(mut tok: Tokenizer, quote_byte: u8) -> (Option<str>, bool) {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let out = std.text.Builder.new()
+    let p = tok.pos
+    let run_start = p
+    while p < n {
+        let b = bytes[p]
+        if b == quote_byte {
+            if p > run_start {
+                out.push_str_range(tok.input, run_start, p - run_start)
+            }
+            tok.pos = p + 1u64
+            return (.Some(out.finish()), false)
+        } else if b == 62u8 {
+            if p > run_start {
+                out.push_str_range(tok.input, run_start, p - run_start)
+            }
+            tok.pos = p + 1u64
+            tok_error(mut tok, "abrupt doctype identifier")
+            return (.Some(out.finish()), true)
+        } else if b == 0u8 {
+            if p > run_start {
+                out.push_str_range(tok.input, run_start, p - run_start)
+            }
+            tok_error(mut tok, "unexpected null in doctype identifier")
+            let _ = out.push_scalar(0xFFFDu32)
+            p += 1u64
+            run_start = p
+        } else {
+            p += 1u64
+        }
+    }
+    if p > run_start {
+        out.push_str_range(tok.input, run_start, p - run_start)
+    }
+    tok.pos = n
+    tok_error(mut tok, "eof in doctype identifier")
+    (.Some(out.finish()), true)
+}
+
+/// Consumes until `>` or EOF in bogus DOCTYPE state.
+priv fn skip_bogus_doctype(mut tok: Tokenizer) {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let gt = std.bytes.find_byte(bytes, tok.pos, n, 62u8)
+    if gt < n {
+        tok.pos = gt + 1u64
+    } else {
+        tok.pos = n
+    }
+}
+
+/// Parses a WHATWG HTML5 DOCTYPE starting right after `<!DOCTYPE`.
+priv fn parse_doctype(mut tok: Tokenizer) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let name: Option<str> = .None
+    let public_id: Option<str> = .None
+    let system_id: Option<str> = .None
+    let force_quirks = false
+
+    // Doctype state: expect whitespace
+    if tok.pos >= n {
+        tok_error(mut tok, "eof in doctype")
+        return .Doctype(DoctypeToken { name, public_id, system_id, force_quirks: true })
+    }
+    if !is_html_ws(bytes[tok.pos]) && bytes[tok.pos] != 62u8 {
+        tok_error(mut tok, "missing whitespace before doctype name")
+    }
+    while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+        tok.pos += 1u64
+    }
+    if tok.pos >= n {
+        tok_error(mut tok, "eof in doctype")
+        return .Doctype(DoctypeToken { name, public_id, system_id, force_quirks: true })
+    }
+    if bytes[tok.pos] == 62u8 {
+        tok.pos += 1u64
+        tok_error(mut tok, "missing doctype name")
+        return .Doctype(DoctypeToken { name, public_id, system_id, force_quirks: true })
+    }
+
+    // DoctypeName
+    let n_start = tok.pos
+    let n_upper = false
+    let n_nul = false
+    while tok.pos < n {
+        let b = bytes[tok.pos]
+        if is_html_ws(b) || b == 62u8 {
+            break
+        }
+        if is_ascii_upper(b) {
+            n_upper = true
+        } else if b == 0u8 {
+            n_nul = true
+            tok_error(mut tok, "unexpected null in doctype name")
+        }
+        tok.pos += 1u64
+    }
+    name = .Some(extract_lower_no_nul(tok.input, n_start, tok.pos, n_upper, n_nul))
+
+    if tok.pos >= n {
+        tok_error(mut tok, "eof in doctype name")
+        return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks: true })
+    }
+    if bytes[tok.pos] == 62u8 {
+        tok.pos += 1u64
+        return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks })
+    }
+
+    // AfterDoctypeName
+    while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+        tok.pos += 1u64
+    }
+    if tok.pos >= n {
+        tok_error(mut tok, "eof after doctype name")
+        return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks: true })
+    }
+    if bytes[tok.pos] == 62u8 {
+        tok.pos += 1u64
+        return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks })
+    }
+
+    if matches_ascii_ci(bytes, tok.pos, "public") {
+        tok.pos += 6u64
+        while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+            tok.pos += 1u64
+        }
+        if tok.pos >= n {
+            return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks: true })
+        }
+        let qb = bytes[tok.pos]
+        if qb == 34u8 || qb == 39u8 {
+            tok.pos += 1u64
+            let (pid, abrupt) = parse_doctype_quoted_id(mut tok, qb)
+            public_id = move pid
+            if abrupt {
+                return .Doctype(DoctypeToken {
+                    name: move name
+                    public_id: move public_id
+                    system_id
+                    force_quirks: true
+                })
+            }
+            // Optional system identifier after public identifier
+            while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+                tok.pos += 1u64
+            }
+            if tok.pos >= n {
+                return .Doctype(DoctypeToken {
+                    name: move name
+                    public_id: move public_id
+                    system_id
+                    force_quirks: true
+                })
+            }
+            if bytes[tok.pos] == 62u8 {
+                tok.pos += 1u64
+                return .Doctype(DoctypeToken {
+                    name: move name
+                    public_id: move public_id
+                    system_id
+                    force_quirks
+                })
+            }
+            let sqb = bytes[tok.pos]
+            if sqb == 34u8 || sqb == 39u8 {
+                tok.pos += 1u64
+                let (sid, s_abrupt) = parse_doctype_quoted_id(mut tok, sqb)
+                system_id = move sid
+                if s_abrupt {
+                    return .Doctype(DoctypeToken {
+                        name: move name
+                        public_id: move public_id
+                        system_id: move system_id
+                        force_quirks: true
+                    })
+                }
+                while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+                    tok.pos += 1u64
+                }
+                if tok.pos >= n {
+                    force_quirks = true
+                } else if bytes[tok.pos] == 62u8 {
+                    tok.pos += 1u64
+                } else {
+                    tok_error(mut tok, "unexpected characters after doctype system identifier")
+                    skip_bogus_doctype(mut tok)
+                }
+                return .Doctype(DoctypeToken {
+                    name: move name
+                    public_id: move public_id
+                    system_id: move system_id
+                    force_quirks
+                })
+            } else {
+                tok_error(mut tok, "bogus doctype after public identifier")
+                force_quirks = true
+                skip_bogus_doctype(mut tok)
+                return .Doctype(DoctypeToken {
+                    name: move name
+                    public_id: move public_id
+                    system_id
+                    force_quirks
+                })
+            }
+        } else {
+            force_quirks = true
+            skip_bogus_doctype(mut tok)
+            return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks })
+        }
+    } else if matches_ascii_ci(bytes, tok.pos, "system") {
+        tok.pos += 6u64
+        while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+            tok.pos += 1u64
+        }
+        if tok.pos >= n {
+            return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks: true })
+        }
+        let sqb = bytes[tok.pos]
+        if sqb == 34u8 || sqb == 39u8 {
+            tok.pos += 1u64
+            let (sid, s_abrupt) = parse_doctype_quoted_id(mut tok, sqb)
+            system_id = move sid
+            if s_abrupt {
+                return .Doctype(DoctypeToken {
+                    name: move name
+                    public_id
+                    system_id: move system_id
+                    force_quirks: true
+                })
+            }
+            while tok.pos < n && is_html_ws(bytes[tok.pos]) {
+                tok.pos += 1u64
+            }
+            if tok.pos >= n {
+                force_quirks = true
+            } else if bytes[tok.pos] == 62u8 {
+                tok.pos += 1u64
+            } else {
+                tok_error(mut tok, "unexpected characters after doctype system identifier")
+                skip_bogus_doctype(mut tok)
+            }
+            return .Doctype(DoctypeToken {
+                name: move name
+                public_id
+                system_id: move system_id
+                force_quirks
+            })
+        } else {
+            force_quirks = true
+            skip_bogus_doctype(mut tok)
+            return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks })
+        }
+    } else {
+        tok_error(mut tok, "invalid character sequence after doctype name")
+        force_quirks = true
+        skip_bogus_doctype(mut tok)
+        return .Doctype(DoctypeToken { name: move name, public_id, system_id, force_quirks })
+    }
+}
+
+/// Parses a `<![CDATA[...]]>` section in foreign content (starting right after `<![CDATA[`).
+priv fn parse_cdata(mut tok: Tokenizer) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    let start = tok.pos
+    let p = start
+    while p < n {
+        let br = std.bytes.find_byte(bytes, p, n, 93u8)
+        if br >= n {
+            tok.pos = n
+            tok_error(mut tok, "eof in cdata section")
+            return .Characters(tok.input[start..n].clone())
+        }
+        if br + 2u64 < n && bytes[br + 1u64] == 93u8 && bytes[br + 2u64] == 62u8 {
+            tok.pos = br + 3u64
+            return .Characters(tok.input[start..br].clone())
+        }
+        p = br + 1u64
+    }
+    tok.pos = n
+    .Characters(tok.input[start..n].clone())
+}
+
+/// Parses RCDATA (`decode_refs == true`) or RAWTEXT (`decode_refs == false`) up to the matching
+/// appropriate end tag or EOF.
+priv fn parse_raw_or_rcdata(mut tok: Tokenizer, decode_refs: bool) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    if tok.pos >= n {
+        return .Eof
+    }
+    let out = std.text.Builder.new()
+    while tok.pos < n {
+        let stop = if decode_refs {
+            std.bytes.find_byte3(bytes, tok.pos, n, 60u8, 38u8, 0u8)
+        } else {
+            std.bytes.find_byte2(bytes, tok.pos, n, 60u8, 0u8)
+        }
+        if stop > tok.pos {
+            out.push_str_range(tok.input, tok.pos, stop - tok.pos)
+        }
+        if stop >= n {
+            tok.pos = n
+            break
+        }
+        let b = bytes[stop]
+        if b == 0u8 {
+            tok_error(mut tok, "unexpected null in raw/rcdata")
+            let _ = out.push_scalar(0xFFFDu32)
+            tok.pos = stop + 1u64
+        } else if b == 38u8 {
+            tok.pos = append_char_ref(mut tok, stop, false, mut out)
+        } else {
+            // b == '<'
+            if stop + 1u64 < n && bytes[stop + 1u64] == 47u8 {
+                let end_after = match_appropriate_end_tag(bytes, stop + 1u64, tok.last_start_tag)
+                if end_after != 0u64 {
+                    let end_name = tok.last_start_tag.clone()
+                    tok.pos = end_after
+                    tok.state = .Data
+                    let end_tok = finish_tag_attrs(mut tok, move end_name, true)
+                    if out.is_empty() {
+                        return move end_tok
+                    }
+                    tok.pending = .Some(move end_tok)
+                    return .Characters(out.finish())
+                }
+            }
+            out.push_byte(60u8)
+            tok.pos = stop + 1u64
+        }
+    }
+    if out.is_empty() {
+        .Eof
+    } else {
+        .Characters(out.finish())
+    }
+}
+
+/// Parses WHATWG §13.2.5.4 + §13.2.5.15-31 ScriptData (including escaped and double-escaped states).
+priv fn parse_script_data(mut tok: Tokenizer) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    if tok.pos >= n {
+        return .Eof
+    }
+    let out = std.text.Builder.new()
+    // substate:
+    // 0 = ScriptData
+    // 1 = ScriptDataEscaped
+    // 2 = ScriptDataEscapedDash
+    // 3 = ScriptDataEscapedDashDash
+    // 4 = ScriptDataDoubleEscaped
+    // 5 = ScriptDataDoubleEscapedDash
+    // 6 = ScriptDataDoubleEscapedDashDash
+    let sub: u8 = 0u8
+
+    while tok.pos < n {
+        if sub == 0u8 {
+            let stop = std.bytes.find_byte2(bytes, tok.pos, n, 60u8, 0u8)
+            if stop > tok.pos {
+                out.push_str_range(tok.input, tok.pos, stop - tok.pos)
+            }
+            if stop >= n {
+                tok.pos = n
+                break
+            }
+            if bytes[stop] == 0u8 {
+                tok_error(mut tok, "unexpected null in script data")
+                let _ = out.push_scalar(0xFFFDu32)
+                tok.pos = stop + 1u64
+            } else {
+                // '<' in ScriptData
+                if stop + 1u64 < n && bytes[stop + 1u64] == 47u8 {
+                    let end_after = match_appropriate_end_tag(bytes, stop + 1u64, tok.last_start_tag)
+                    if end_after != 0u64 {
+                        let end_name = tok.last_start_tag.clone()
+                        tok.pos = end_after
+                        tok.state = .Data
+                        let end_tok = finish_tag_attrs(mut tok, move end_name, true)
+                        if out.is_empty() {
+                            return move end_tok
+                        }
+                        tok.pending = .Some(move end_tok)
+                        return .Characters(out.finish())
+                    }
+                } else if matches_ascii_exact(bytes, stop, "<!--") {
+                    out.push_str("<!--")
+                    tok.pos = stop + 4u64
+                    sub = 3u8 // ScriptDataEscapedDashDash
+                    continue
+                }
+                out.push_byte(60u8)
+                tok.pos = stop + 1u64
+            }
+        } else if sub == 1u8 || sub == 4u8 {
+            let is_double = sub == 4u8
+            let stop = std.bytes.find_byte3(bytes, tok.pos, n, 45u8, 60u8, 0u8)
+            if stop > tok.pos {
+                out.push_str_range(tok.input, tok.pos, stop - tok.pos)
+            }
+            if stop >= n {
+                tok.pos = n
+                tok_error(mut tok, "eof in script escaped state")
+                break
+            }
+            let b = bytes[stop]
+            if b == 0u8 {
+                tok_error(mut tok, "unexpected null in script data")
+                let _ = out.push_scalar(0xFFFDu32)
+                tok.pos = stop + 1u64
+            } else if b == 45u8 {
+                out.push_byte(45u8)
+                tok.pos = stop + 1u64
+                sub = if is_double { 5u8 } else { 2u8 }
+            } else {
+                // b == '<'
+                if !is_double {
+                    if stop + 1u64 < n && bytes[stop + 1u64] == 47u8 {
+                        let end_after = match_appropriate_end_tag(bytes, stop + 1u64, tok.last_start_tag)
+                        if end_after != 0u64 {
+                            let end_name = tok.last_start_tag.clone()
+                            tok.pos = end_after
+                            tok.state = .Data
+                            let end_tok = finish_tag_attrs(mut tok, move end_name, true)
+                            if out.is_empty() {
+                                return move end_tok
+                            }
+                            tok.pending = .Some(move end_tok)
+                            return .Characters(out.finish())
+                        }
+                    } else if match_script_keyword_boundary(bytes, stop + 1u64) {
+                        out.push_str_range(tok.input, stop, 8u64)
+                        tok.pos = stop + 8u64
+                        sub = 4u8 // ScriptDataDoubleEscaped
+                        continue
+                    }
+                    out.push_byte(60u8)
+                    tok.pos = stop + 1u64
+                } else {
+                    if stop + 1u64 < n && bytes[stop + 1u64] == 47u8 && match_script_keyword_boundary(bytes, stop + 2u64) {
+                        out.push_str_range(tok.input, stop, 9u64)
+                        tok.pos = stop + 9u64
+                        sub = 1u8 // back to ScriptDataEscaped
+                        continue
+                    }
+                    out.push_byte(60u8)
+                    tok.pos = stop + 1u64
+                }
+            }
+        } else if sub == 2u8 || sub == 5u8 {
+            // EscapedDash / DoubleEscapedDash
+            let is_double = sub == 5u8
+            let b = bytes[tok.pos]
+            if b == 45u8 {
+                out.push_byte(45u8)
+                tok.pos += 1u64
+                sub = if is_double { 6u8 } else { 3u8 }
+            } else if b == 60u8 {
+                sub = if is_double { 4u8 } else { 1u8 }
+            } else if b == 0u8 {
+                let _ = out.push_scalar(0xFFFDu32)
+                tok.pos += 1u64
+                sub = if is_double { 4u8 } else { 1u8 }
+            } else {
+                // Reconsume in Escaped / DoubleEscaped
+                sub = if is_double { 4u8 } else { 1u8 }
+            }
+        } else {
+            // EscapedDashDash (3) / DoubleEscapedDashDash (6)
+            let is_double = sub == 6u8
+            let b = bytes[tok.pos]
+            if b == 62u8 {
+                out.push_byte(62u8)
+                tok.pos += 1u64
+                sub = 0u8 // back to ScriptData!
+            } else if b == 45u8 {
+                out.push_byte(45u8)
+                tok.pos += 1u64
+            } else if b == 60u8 {
+                sub = if is_double { 4u8 } else { 1u8 }
+            } else if b == 0u8 {
+                let _ = out.push_scalar(0xFFFDu32)
+                tok.pos += 1u64
+                sub = if is_double { 4u8 } else { 1u8 }
+            } else {
+                sub = if is_double { 4u8 } else { 1u8 }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        .Eof
+    } else {
+        .Characters(out.finish())
+    }
+}
+
+/// Parses PLAINTEXT state (consumes to EOF, replacing NUL with U+FFFD).
+priv fn parse_plaintext(mut tok: Tokenizer) -> Token {
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+    if tok.pos >= n {
+        return .Eof
+    }
+    let start = tok.pos
+    let first_nul = std.bytes.find_byte(bytes, start, n, 0u8)
+    if first_nul == n {
+        tok.pos = n
+        return .Characters(tok.input[start..n].clone())
+    }
+    let out = std.text.Builder.with_capacity(n - start)
+    let p = start
+    let nul = first_nul
+    while p < n {
+        if nul > p {
+            out.push_str_range(tok.input, p, nul - p)
+        }
+        if nul >= n {
+            break
+        }
+        tok_error(mut tok, "unexpected null in plaintext")
+        let _ = out.push_scalar(0xFFFDu32)
+        p = nul + 1u64
+        nul = std.bytes.find_byte(bytes, p, n, 0u8)
+    }
+    tok.pos = n
+    .Characters(out.finish())
+}
+
+/// Returns the next HTML5 token from the tokenizer stream (`Token.Eof` when exhausted).
+pub fn Tokenizer.next_token(mut tok: Tokenizer) -> Token {
+    if tok.pending.is_some() {
+        let p = std.mem.replace(mut tok.pending, .None)
+        if move p is .Some(t) {
+            return move t
+        }
+    }
+
+    match tok.state {
+        .Rcdata => return parse_raw_or_rcdata(mut tok, true)
+        .Rawtext => return parse_raw_or_rcdata(mut tok, false)
+        .ScriptData => return parse_script_data(mut tok)
+        .Plaintext => return parse_plaintext(mut tok)
+        .Data => ()
+    }
+
+    let bytes: [u8] = tok.input
+    let n = bytes.len
+
+    while tok.pos < n {
+        let b = bytes[tok.pos]
+        if b == 0u8 {
+            tok.pos += 1u64
+            tok_error(mut tok, "unexpected null character in data state")
+            return .NullChar
+        }
+        if b == 60u8 {
+            // TagOpen state
+            let p = tok.pos + 1u64
+            if p >= n {
+                tok.pos = n
+                tok_error(mut tok, "eof before tag name")
+                return .Characters("<")
+            }
+            let next_b = bytes[p]
+            if next_b == 33u8 {
+                // MarkupDeclarationOpen
+                let after_bang = p + 1u64
+                if matches_ascii_exact(bytes, after_bang, "--") {
+                    tok.pos = after_bang + 2u64
+                    return parse_comment(mut tok)
+                }
+                if matches_ascii_ci(bytes, after_bang, "doctype") {
+                    tok.pos = after_bang + 7u64
+                    return parse_doctype(mut tok)
+                }
+                if matches_ascii_exact(bytes, after_bang, "[CDATA[") {
+                    if tok.in_foreign {
+                        tok.pos = after_bang + 7u64
+                        return parse_cdata(mut tok)
+                    }
+                    tok_error(mut tok, "cdata in html content")
+                    tok.pos = after_bang
+                    return parse_bogus_comment(mut tok)
+                }
+                tok_error(mut tok, "incorrectly opened comment")
+                tok.pos = after_bang
+                return parse_bogus_comment(mut tok)
+            } else if next_b == 47u8 {
+                // EndTagOpen
+                let after_slash = p + 1u64
+                if after_slash >= n {
+                    tok.pos = n
+                    tok_error(mut tok, "eof in end tag open")
+                    return .Characters("</")
+                }
+                let eb = bytes[after_slash]
+                if eb == 62u8 {
+                    // Empty end tag </> -> ignore and continue
+                    tok_error(mut tok, "missing end tag name")
+                    tok.pos = after_slash + 1u64
+                    continue
+                }
+                if is_ascii_alpha(eb) {
+                    tok.pos = after_slash
+                    return parse_tag(mut tok, true)
+                }
+                tok_error(mut tok, "invalid first character of end tag name")
+                tok.pos = after_slash
+                return parse_bogus_comment(mut tok)
+            } else if next_b == 63u8 {
+                // Unexpected question mark instead of tag name -> BogusComment including '?'
+                tok_error(mut tok, "unexpected question mark instead of tag name")
+                tok.pos = p
+                return parse_bogus_comment(mut tok)
+            } else if is_ascii_alpha(next_b) {
+                tok.pos = p
+                return parse_tag(mut tok, false)
+            } else {
+                // Invalid first char of tag name: emit '<' and reconsume next_b in Data
+                tok_error(mut tok, "invalid first character of tag name")
+                tok.pos = p
+                return .Characters("<")
+            }
+        }
+
+        // Data state SIMD fast-scan run: copy full text chunks until '<', '&', or 0x00!
+        let start = tok.pos
+        let first_stop = std.bytes.find_byte3(bytes, start, n, 60u8, 38u8, 0u8)
+        if first_stop == n || bytes[first_stop] != 38u8 {
+            // Fast path: pure text with zero entities — single zero-builder slice!
+            tok.pos = first_stop
+            return .Characters(tok.input[start..first_stop].clone())
+        }
+
+        // Contains '&': accumulate decoded text run until '<', 0x00, or EOF.
+        let out = std.text.Builder.with_capacity(64u64)
+        let p = start
+        let stop = first_stop
+        while p < n {
+            if stop > p {
+                out.push_str_range(tok.input, p, stop - p)
+            }
+            if stop >= n || bytes[stop] != 38u8 {
+                tok.pos = stop
+                break
+            }
+            p = append_char_ref(mut tok, stop, false, mut out)
+            tok.pos = p
+            stop = std.bytes.find_byte3(bytes, p, n, 60u8, 38u8, 0u8)
+        }
+        return .Characters(out.finish())
+    }
+
+    .Eof
+}

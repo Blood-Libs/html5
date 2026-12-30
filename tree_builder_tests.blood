@@ -1,0 +1,375 @@
+/// Comprehensive WHATWG HTML5 Tree Builder, Flat-Arena DOM, Serializer & Fragment Parsing tests
+/// ported from html5ever & WHATWG HTML5 conformance cases.
+namespace html5
+
+test "tree: implicit html, head, and body creation" {
+    let d0 = parse("")
+    assert d0.to_html() == "<html><head></head><body></body></html>"
+    assert d0.quirks_mode == .Quirks
+
+    let d1 = parse("<!DOCTYPE html>Hello")
+    assert d1.to_html() == "<!DOCTYPE html><html><head></head><body>Hello</body></html>"
+    assert d1.quirks_mode == .NoQuirks
+
+    let d2 = parse("<!DOCTYPE html><title>Page</title><p>Hi")
+    assert d2.to_html() == "<!DOCTYPE html><html><head><title>Page</title></head><body><p>Hi</p></body></html>"
+    assert d2.title() == .Some("Page")
+}
+
+test "tree: DOCTYPE quirks mode classification (NoQuirks, LimitedQuirks, Quirks)" {
+    assert parse("<!DOCTYPE html>").quirks_mode == .NoQuirks
+    assert parse("<!DOCTYPE html SYSTEM \"about:legacy-compat\">").quirks_mode == .NoQuirks
+    assert parse("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">").quirks_mode == .NoQuirks
+    assert parse("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">").quirks_mode == .LimitedQuirks
+    assert parse("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">").quirks_mode == .LimitedQuirks
+    assert parse("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">").quirks_mode == .Quirks
+    assert parse("<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">").quirks_mode == .Quirks
+    assert parse("<!DOCTYPE foo>").quirks_mode == .Quirks
+    assert parse("<p>no doctype</p>").quirks_mode == .Quirks
+}
+
+test "tree: duplicate html and body tags merge missing attributes" {
+    let doc = parse("<!DOCTYPE html><html lang=\"en\"><body id=\"b1\"><html lang=\"fr\" class=\"root\"><body id=\"b2\" data-x=\"1\"><p>ok</p></body></html>")
+    let .Some(html) = doc.html_element() else {
+        assert false
+        return
+    }
+    let .Some(body) = doc.body() else {
+        assert false
+        return
+    }
+    assert doc.get_attr(html, "lang") == .Some("en")
+    assert doc.get_attr(html, "class") == .Some("root")
+    assert doc.get_attr(body, "id") == .Some("b1")
+    assert doc.get_attr(body, "data-x") == .Some("1")
+}
+
+test "tree: implicit closing of p, li, dt/dd, headings, option, and quirks" {
+    let d1 = parse("<!DOCTYPE html><p>a<p>b<div>c</div></p>")
+    assert d1.inner_html(d1.body() ?? d1.root()) == "<p>a</p><p>b</p><div>c</div><p></p>"
+
+    let d2 = parse("<!DOCTYPE html><ul><li>1<li>2<ul><li>2a<li>2b</ul><li>3</ul>")
+    assert d2.inner_html(d2.body() ?? d2.root()) == "<ul><li>1</li><li>2<ul><li>2a</li><li>2b</li></ul></li><li>3</li></ul>"
+
+    let d3 = parse("<!DOCTYPE html><dl><dt>k1<dd>v1<dt>k2<dd>v2</dl>")
+    assert d3.inner_html(d3.body() ?? d3.root()) == "<dl><dt>k1</dt><dd>v1</dd><dt>k2</dt><dd>v2</dd></dl>"
+
+    let d4 = parse("<!DOCTYPE html><h1>Title<h2>Sub</h2>")
+    assert d4.inner_html(d4.body() ?? d4.root()) == "<h1>Title</h1><h2>Sub</h2>"
+
+    let d5 = parse("<!DOCTYPE html><select><option>a<option>b<optgroup label=\"g\"><option>c<option>d</select>")
+    assert d5.inner_html(d5.body() ?? d5.root()) == "<select><option>a</option><option>b</option><optgroup label=\"g\"><option>c</option><option>d</option></optgroup></select>"
+
+    // </br> acts as <br>, <image> becomes <img>
+    let d6 = parse("<!DOCTYPE html>a</br><image src=\"x.png\">b")
+    assert d6.inner_html(d6.body() ?? d6.root()) == "a<br><img src=\"x.png\">b"
+}
+
+test "tree: void elements never consume children" {
+    let doc = parse("<!DOCTYPE html><p>a<br>b<hr><img src=\"a.png\"><input type=\"text\"><wbr>end</p>")
+    assert doc.inner_html(doc.body() ?? doc.root()) == "<p>a<br>b</p><hr><img src=\"a.png\"><input type=\"text\"><wbr>end<p></p>"
+}
+
+test "tree: pre, listing, and textarea strip a single leading newline" {
+    let d1 = parse("<!DOCTYPE html><pre>\nhello</pre><pre>\n\nhello</pre><textarea>\nval</textarea>")
+    assert d1.inner_html(d1.body() ?? d1.root()) == "<pre>hello</pre><pre>\nhello</pre><textarea>val</textarea>"
+}
+
+test "tree: adoption agency algorithm for misnested formatting elements" {
+    // Classic <b>1<i>2</b>3</i> -> <b>1<i>2</i></b><i>3</i>
+    let d1 = parse("<!DOCTYPE html><b>1<i>2</b>3</i>")
+    assert d1.inner_html(d1.body() ?? d1.root()) == "<b>1<i>2</i></b><i>3</i>"
+
+    // Formatting crossing special block boundary: <b>1<p>2</b>3</p> -> <b>1</b><p><b>2</b>3</p>
+    let d2 = parse("<!DOCTYPE html><b>1<p>2</b>3</p>")
+    assert d2.inner_html(d2.body() ?? d2.root()) == "<b>1</b><p><b>2</b>3</p>"
+
+    // Multi-level formatting: <b><i><u>1</b>2</i>3</u>
+    let d3 = parse("<!DOCTYPE html><b><i><u>1</b>2</i>3</u>")
+    assert d3.inner_html(d3.body() ?? d3.root()) == "<b><i><u>1</u></i></b><i><u>2</u></i><u>3</u>"
+
+    // Misnested <a> tags: <a>1<p>2<a>3</a>4</p>
+    let d4 = parse("<!DOCTYPE html><a href=\"1\">a<p>b<a href=\"2\">c</a>d</p>")
+    assert d4.inner_html(d4.body() ?? d4.root()) == "<a href=\"1\">a</a><p><a href=\"1\">b</a><a href=\"2\">c</a>d</p>"
+
+    // Formatting with attributes preserved on reconstruction
+    let d5 = parse("<!DOCTYPE html><b class=\"hi\">1<p>2</b>3</p>")
+    assert d5.inner_html(d5.body() ?? d5.root()) == "<b class=\"hi\">1</b><p><b class=\"hi\">2</b>3</p>"
+}
+
+test "tree: tables, implicit tbody/tr, caption, colgroup, and foster parenting" {
+    // Implicit tbody & auto-closed td/tr
+    let d1 = parse("<!DOCTYPE html><table><tr><td>a<td>b<tr><td>c</table>")
+    assert d1.inner_html(d1.body() ?? d1.root()) == "<table><tbody><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></tbody></table>"
+
+    // Implicit tbody + tr for bare td/th
+    let d2 = parse("<!DOCTYPE html><table><td>1<th>2</table>")
+    assert d2.inner_html(d2.body() ?? d2.root()) == "<table><tbody><tr><td>1</td><th>2</th></tr></tbody></table>"
+
+    // Caption and colgroup/col
+    let d3 = parse("<!DOCTYPE html><table><caption>Cap<col class=\"c1\"><col><tr><td>x</table>")
+    assert d3.inner_html(d3.body() ?? d3.root()) == "<table><caption>Cap</caption><colgroup><col class=\"c1\"><col></colgroup><tbody><tr><td>x</td></tr></tbody></table>"
+
+    // Foster parenting element before table
+    let d4 = parse("<!DOCTYPE html><table><b>foster</b><tr><td>cell</td></tr></table>")
+    assert d4.inner_html(d4.body() ?? d4.root()) == "<b>foster</b><table><tbody><tr><td>cell</td></tr></tbody></table>"
+
+    // Foster parenting non-whitespace text before table
+    let d5 = parse("<!DOCTYPE html><table>oops<tr><td>cell</td></tr></table>")
+    assert d5.inner_html(d5.body() ?? d5.root()) == "oops<table><tbody><tr><td>cell</td></tr></tbody></table>"
+
+    // Pure whitespace inside table stays inside table (not foster parented)
+    let d6 = parse("<!DOCTYPE html><table>  <tr><td>cell</td></tr></table>")
+    assert d6.inner_html(d6.body() ?? d6.root()) == "<table>  <tbody><tr><td>cell</td></tr></tbody></table>"
+
+    // Select inside table closes on table cell tag
+    let d7 = parse("<!DOCTYPE html><table><tr><td><select><option>1<td>2</table>")
+    assert d7.inner_html(d7.body() ?? d7.root()) == "<table><tbody><tr><td><select><option>1</option></select></td><td>2</td></tr></tbody></table>"
+
+    // Quirks vs NoQuirks <p><table> interaction
+    let d_noq = parse("<!DOCTYPE html><p>a<table><tr><td>b</table>")
+    assert d_noq.inner_html(d_noq.body() ?? d_noq.root()) == "<p>a</p><table><tbody><tr><td>b</td></tr></tbody></table>"
+    let d_q = parse("<p>a<table><tr><td>b</table>")
+    assert d_q.inner_html(d_q.body() ?? d_q.root()) == "<p>a<table><tbody><tr><td>b</td></tr></tbody></table></p>"
+}
+
+test "tree: script, style, textarea, title, xmp, and iframe raw text serialization" {
+    let doc = parse("<!DOCTYPE html><head><title>a &amp; b <c></title><style>a > b & c</style></head><body><script>if (a < b && c > d) { var s = '<!-- <script></script> -->'; }</script><textarea>1 &lt; 2</textarea></body>")
+    assert doc.title() == .Some("a & b <c>")
+    let styles = doc.get_elements_by_tag_name("style")
+    assert styles.len() == 1u64
+    assert doc.text_content(styles[0u64]) == "a > b & c"
+    // Style text serialized unescaped per WHATWG §13.3
+    assert doc.outer_html(styles[0u64]) == "<style>a > b & c</style>"
+
+    let scripts = doc.get_elements_by_tag_name("script")
+    assert scripts.len() == 1u64
+    assert doc.text_content(scripts[0u64]) == "if (a < b && c > d) { var s = '<!-- <script></script> -->'; }"
+    assert doc.outer_html(scripts[0u64]) == "<script>if (a < b && c > d) { var s = '<!-- <script></script> -->'; }</script>"
+
+    // Textarea IS escaped when serialized!
+    let tas = doc.get_elements_by_tag_name("textarea")
+    assert tas.len() == 1u64
+    assert doc.text_content(tas[0u64]) == "1 < 2"
+    assert doc.outer_html(tas[0u64]) == "<textarea>1 &lt; 2</textarea>"
+}
+
+test "tree: SVG and MathML foreign content, case adjustments, CDATA, and HTML breakout" {
+    let html = "<!DOCTYPE html><svg viewbox=\"0 0 100 100\" preserveaspectratio=\"xMidYMid\"><lineargradient id=\"g\"><stop offset=\"0%\"/></lineargradient><path d=\"M0 0\"/><![CDATA[a < b & c]]><foreignobject><p>in html</p></foreignobject></svg>"
+    let doc = parse(html)
+    let svgs = doc.get_elements_by_tag_name("svg")
+    assert svgs.len() == 1u64
+    let svg = svgs[0u64]
+    assert doc.namespace(svg) == .Some(.Svg)
+    assert doc.get_attr(svg, "viewBox") == .Some("0 0 100 100")
+    assert doc.get_attr(svg, "preserveAspectRatio") == .Some("xMidYMid")
+
+    let grads = doc.get_elements_by_tag_name("linearGradient")
+    assert grads.len() == 1u64
+    assert doc.namespace(grads[0u64]) == .Some(.Svg)
+
+    let ps = doc.get_elements_by_tag_name("p")
+    assert ps.len() == 1u64
+    assert doc.namespace(ps[0u64]) == .Some(.Html)
+    assert doc.text_content(ps[0u64]) == "in html"
+
+    // Check serialized SVG preserves adjusted names and closing tags on foreign self-closed elements
+    assert doc.outer_html(svg) == "<svg viewBox=\"0 0 100 100\" preserveAspectRatio=\"xMidYMid\"><linearGradient id=\"g\"><stop offset=\"0%\"></stop></linearGradient><path d=\"M0 0\"></path>a &lt; b &amp; c<foreignObject><p>in html</p></foreignObject></svg>"
+
+    // MathML with definitionURL adjustment and HTML integration point
+    let mdoc = parse("<!DOCTYPE html><math><csymbol definitionurl=\"http://example.com\">x</csymbol><mi><b>y</b></mi></math>")
+    let maths = mdoc.get_elements_by_tag_name("math")
+    assert maths.len() == 1u64
+    assert mdoc.namespace(maths[0u64]) == .Some(.MathMl)
+    let csyms = mdoc.get_elements_by_tag_name("csymbol")
+    assert csyms.len() == 1u64
+    assert mdoc.get_attr(csyms[0u64], "definitionURL") == .Some("http://example.com")
+    let bs = mdoc.get_elements_by_tag_name("b")
+    assert bs.len() == 1u64
+    assert mdoc.namespace(bs[0u64]) == .Some(.Html)
+
+    // Foreign breakout tag pops out of <svg>
+    let bdoc = parse("<!DOCTYPE html><svg><g><div>escaped</div></svg>")
+    assert bdoc.inner_html(bdoc.body() ?? bdoc.root()) == "<svg><g></g></svg><div>escaped</div>"
+}
+
+test "tree: fragment parsing across HTML, table, list, RCDATA, RAWTEXT, and SVG contexts" {
+    let f1 = parse_fragment("<p>one<p>two", "div")
+    assert f1.to_html() == "<p>one</p><p>two</p>"
+
+    let f2 = parse_fragment("<td>a<td>b", "tr")
+    assert f2.to_html() == "<td>a</td><td>b</td>"
+
+    let f3 = parse_fragment("<tr><td>1</tr><tr><td>2</tr>", "tbody")
+    assert f3.to_html() == "<tr><td>1</td></tr><tr><td>2</td></tr>"
+
+    let f4 = parse_fragment("<li>x<li>y", "ul")
+    assert f4.to_html() == "<li>x</li><li>y</li>"
+
+    let f5 = parse_fragment("<option>1<option>2", "select")
+    assert f5.to_html() == "<option>1</option><option>2</option>"
+
+    let f6 = parse_fragment("<b>&amp;</b>", "textarea")
+    assert f6.text_content(f6.root()) == "<b>&</b>"
+    assert f6.to_html() == "&lt;b&gt;&amp;&lt;/b&gt;"
+
+    let f7 = parse_fragment("a > b & c", "style")
+    assert f7.text_content(f7.root()) == "a > b & c"
+
+    let f8 = parse_fragment("<lineargradient/><rect width=\"5\"/>", "svg")
+    assert f8.to_html() == "<linearGradient></linearGradient><rect width=\"5\"></rect>"
+    let rects = f8.get_elements_by_tag_name("rect")
+    assert rects.len() == 1u64
+    assert f8.namespace(rects[0u64]) == .Some(.Svg)
+}
+
+test "tree: serializer escaping (NBSP, quotes, angle brackets) and text coalescing" {
+    let doc = parse("<!DOCTYPE html><p title=\"a&quot;b&amp;c&nbsp;d\">1&amp;2&lt;3&gt;4&nbsp;5</p>")
+    let ps = doc.get_elements_by_tag_name("p")
+    assert ps.len() == 1u64
+    // Coalesced into a single Text child node!
+    assert doc.children(ps[0u64]).len() == 1u64
+    assert doc.text_content(ps[0u64]) == "1&2<3>4\u{00A0}5"
+    assert doc.outer_html(ps[0u64]) == "<p title=\"a&quot;b&amp;c&nbsp;d\">1&amp;2&lt;3&gt;4&nbsp;5</p>"
+
+    // Non-NBSP 0xC2 UTF-8 bytes (e.g. U+00A9 copyright © = 0xC2 0xA9) stay untouched
+    let doc2 = parse("<!DOCTYPE html><p title=\"\u{00A9}\">\u{00A9}\u{00A1}\u{00BF}</p>")
+    assert doc2.inner_html(doc2.body() ?? doc2.root()) == "<p title=\"\u{00A9}\">\u{00A9}\u{00A1}\u{00BF}</p>"
+}
+
+test "tree: DOM navigation and query methods" {
+    let doc = parse("<!DOCTYPE html><html><body><div id=\"app\" class=\"main active\"><span class=\"tag\">A</span><!--c--><span class=\"tag active\">B</span></div></body></html>")
+    let .Some(app) = doc.get_element_by_id("app") else {
+        assert false
+        return
+    }
+    assert doc.tag_name(app) == .Some("div")
+    assert doc.has_class(app, "main")
+    assert doc.has_class(app, "active")
+    assert !doc.has_class(app, "mai")
+    assert !doc.has_class(app, "")
+    assert doc.children(app).len() == 3u64
+    assert doc.element_children(app).len() == 2u64
+    assert doc.text_content(app) == "AB"
+    assert doc.get_elements_by_class_name("active").len() == 2u64
+    assert doc.get_elements_by_tag_name("SPAN").len() == 2u64
+    assert doc.descendants(app).len() == 5u64
+}
+
+test "tree: template element preserves table markup without implicit table" {
+    let doc = parse("<!DOCTYPE html><template><tr><td>inside template</td></tr></template>")
+    let tmpls = doc.get_elements_by_tag_name("template")
+    assert tmpls.len() == 1u64
+    assert doc.inner_html(tmpls[0u64]) == "<tr><td>inside template</td></tr>"
+}
+
+test "tree: anti-DoS max_depth and max_nodes limits prevent traps or exhaustion" {
+    // 800 nested <div> elements exceed default max_depth=512
+    let b = std.text.Builder.with_capacity(9000u64)
+    let i: u64 = 0u64
+    while i < 800u64 {
+        b.push_str("<div>")
+        i += 1u64
+    }
+    b.push_str("deep")
+    let j: u64 = 0u64
+    while j < 800u64 {
+        b.push_str("</div>")
+        j += 1u64
+    }
+    let deep_doc = parse(b.finish())
+    assert deep_doc.text_content(deep_doc.root()) == "deep"
+    let serialized = deep_doc.to_html()
+    assert serialized.contains("deep")
+
+    // max_nodes cap safely stops allocating without trapping
+    let capped = parse_with_options(
+        "<!DOCTYPE html><ul><li>1</li><li>2</li><li>3</li><li>4</li><li>5</li><li>6</li><li>7</li><li>8</li><li>9</li><li>10</li></ul>",
+        ParseOptions { max_nodes: 20u64 }
+    )
+    assert capped.hit_node_limit()
+    assert capped.node_count() <= 20u64
+    assert !capped.to_html().is_empty()
+}
+
+test "tree: upstream html5ever regressions (driver meta, strong Noah's Ark, small-fragment)" {
+    // html5ever/tests/driver.rs #716 (leading space stays in <head> per WHATWG InHead whitespace split)
+    let d1 = parse("<meta charset=\"UTF-8\" /><meta charset=\"UTF-8\" /> other stuff")
+    assert d1.get_elements_by_tag_name("meta").len() == 2u64
+    assert d1.text_content(d1.head() ?? d1.root()) == " "
+    assert d1.text_content(d1.body() ?? d1.root()) == "other stuff"
+
+    // html5ever/data/bench/strong.html style Noah's Ark clause:
+    // 16 nested identical <strong> tags inside <p>first</p><p>second</p> reconstruct at most 3 <strong>s in the second <p>!
+    let sb = std.text.Builder.new()
+    sb.push_str("<!DOCTYPE html><p>")
+    let k: u64 = 0u64
+    while k < 16u64 {
+        sb.push_str("<strong>")
+        k += 1u64
+    }
+    sb.push_str("first</p><p>second</p>")
+    let d2 = parse(sb.finish())
+    let ps = d2.get_elements_by_tag_name("p")
+    assert ps.len() == 2u64
+    assert d2.outer_html(ps[1u64]) == "<p><strong><strong><strong>second</strong></strong></strong></p>"
+
+    // html5ever/data/bench/small-fragment.html
+    let frag = "<p>In July 1992, the <a href=\"http://en.wikipedia.org/wiki/X/Open\" title=\"X/Open\">X/Open</a> committee XoJIG was looking for a better encoding. Dave Prosser of <a href=\"http://en.wikipedia.org/wiki/Unix_System_Laboratories\" title=\"Unix System Laboratories\">Unix System Laboratories</a> submitted a proposal that 7-bit ASCII characters would <i>only</i> represent themselves and lacked <a href=\"http://en.wikipedia.org/wiki/Self-synchronizing_code\" title=\"Self-synchronizing code\">self-synchronization</a>."
+    let d3 = parse_fragment(frag, "div")
+    assert d3.get_elements_by_tag_name("a").len() == 3u64
+    assert d3.get_elements_by_tag_name("i").len() == 1u64
+    assert d3.select("p > a[title]")?.len() == 3u64
+}
+
+test "tree: frameset, noscript modes, nested form, button auto-close, xmp, iframe, plaintext" {
+    // Frameset document
+    let df = parse("<!DOCTYPE html><html><head></head><frameset cols=\"50%,50%\"><frame src=\"a.html\"><frame src=\"b.html\"><noframes>No frames</noframes></frameset></html>")
+    assert df.get_elements_by_tag_name("frameset").len() == 1u64
+    assert df.get_elements_by_tag_name("frame").len() == 2u64
+    assert df.get_elements_by_tag_name("body").len() == 0u64
+
+    // Noscript with scripting enabled (rawtext) vs disabled (normal children)
+    let dns_on = parse_with_options(
+        "<!DOCTYPE html><head><noscript><link rel=\"stylesheet\" href=\"a.css\"></noscript></head>",
+        ParseOptions { scripting_enabled: true }
+    )
+    assert dns_on.get_elements_by_tag_name("link").len() == 0u64
+    assert dns_on.text_content(dns_on.get_elements_by_tag_name("noscript")[0u64]) == "<link rel=\"stylesheet\" href=\"a.css\">"
+
+    let dns_off = parse_with_options(
+        "<!DOCTYPE html><head><noscript><link rel=\"stylesheet\" href=\"a.css\"></noscript></head>",
+        ParseOptions { scripting_enabled: false }
+    )
+    assert dns_off.get_elements_by_tag_name("link").len() == 1u64
+
+    // Nested <form> is ignored; nested <button> auto-closes previous <button>
+    let dform = parse("<!DOCTYPE html><form id=\"f1\"><form id=\"f2\"><button>A<button>B</button></form>")
+    assert dform.get_elements_by_tag_name("form").len() == 1u64
+    assert dform.inner_html(dform.get_elements_by_tag_name("form")[0u64]) == "<button>A</button><button>B</button>"
+
+    // <xmp>, <iframe>, <noembed>, <plaintext> raw text
+    let draw = parse("<!DOCTYPE html><xmp><b>raw</b></xmp><iframe><p>fallback</p></iframe><noembed><i>x</i></noembed><plaintext><div>literal")
+    assert draw.text_content(draw.get_elements_by_tag_name("xmp")[0u64]) == "<b>raw</b>"
+    assert draw.text_content(draw.get_elements_by_tag_name("iframe")[0u64]) == "<p>fallback</p>"
+    assert draw.text_content(draw.get_elements_by_tag_name("noembed")[0u64]) == "<i>x</i>"
+    assert draw.text_content(draw.get_elements_by_tag_name("plaintext")[0u64]) == "<div>literal"
+    assert draw.outer_html(draw.get_elements_by_tag_name("xmp")[0u64]) == "<xmp><b>raw</b></xmp>"
+}
+
+test "tree: full realistic HTML5 document end-to-end parse, query, and roundtrip" {
+    let page = "<!DOCTYPE html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\"><title>Blood &amp; HTML5 — Demo</title><style>.card > a { color: #09f; }</style></head><body><nav><a href=\"/\" class=\"brand\">Blood</a></nav><main><article class=\"post\" data-tags=\"blood parser html5\"><h1>Parser &ldquo;HTML5&rdquo;</h1><table><thead><tr><th>Feature<th>Status<tbody><tr><td>Tokenizer<td>100%<tr><td>Selectors<td>100%</table><svg viewbox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\"/></svg></article></main><script>const ok = 1 < 2 && 3 > 1;</script></body></html>"
+    let doc = parse(page)
+    assert doc.quirks_mode == .NoQuirks
+    assert doc.title() == .Some("Blood & HTML5 \u{2014} Demo")
+    assert doc.select("article[data-tags~=\"html5\"] > h1")?.len() == 1u64
+    let h1 = doc.select_one("h1")?
+    assert doc.text_content(h1 ?? doc.root()) == "Parser \u{201C}HTML5\u{201D}"
+    assert doc.select("tbody > tr > td:last-child")?.len() == 2u64
+    assert doc.select("svg[viewBox] > circle")?.len() == 1u64
+    // Roundtrip: parse(doc.to_html()).to_html() == doc.to_html()
+    let ser1 = doc.to_html()
+    let ser2 = parse(ser1).to_html()
+    assert ser1 == ser2
+}
+

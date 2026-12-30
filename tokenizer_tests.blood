@@ -1,0 +1,218 @@
+/// Comprehensive WHATWG §13.2.5 Tokenizer tests (`tokenizer.blood`):
+/// tags, attributes, quotes, entities, comments, bogus comments, DOCTYPEs,
+/// RCDATA, RAWTEXT, ScriptData (normal/escaped/double-escaped), PLAINTEXT,
+/// CDATA in foreign vs HTML content, newline normalization, and EOF edge cases.
+namespace html5
+
+test "tokenizer: basic tags, text runs, and ASCII lowercasing" {
+    let toks = tokenize("<DIV id=\"Main\" CLASS='a b' data-n=42 disabled>Hello &amp; world</DIV>")
+    assert toks.len() == 3u64
+    match toks[0u64] {
+        .StartTag(t) => {
+            assert t.name == "div"
+            assert !t.self_closing
+            assert !t.had_duplicate_attrs
+            assert t.attrs.len() == 4u64
+            assert t.attrs[0u64].name == "id" && t.attrs[0u64].value == "Main"
+            assert t.attrs[1u64].name == "class" && t.attrs[1u64].value == "a b"
+            assert t.attrs[2u64].name == "data-n" && t.attrs[2u64].value == "42"
+            assert t.attrs[3u64].name == "disabled" && t.attrs[3u64].value == ""
+        }
+        _ => assert false
+    }
+    assert toks[1u64] == .Characters("Hello & world")
+    match toks[2u64] {
+        .EndTag(t) => assert t.name == "div"
+        _ => assert false
+    }
+}
+
+test "tokenizer: duplicate attributes keep first and flag duplicate" {
+    let toks = tokenize("<p id=\"first\" id=\"second\" ID=\"third\">")
+    assert toks.len() == 1u64
+    match toks[0u64] {
+        .StartTag(t) => {
+            assert t.had_duplicate_attrs
+            assert t.attrs.len() == 1u64
+            assert t.attrs[0u64].value == "first"
+        }
+        _ => assert false
+    }
+}
+
+test "tokenizer: self-closing tags and solidus recovery" {
+    let toks = tokenize("<br/><img src=a.png / alt=hi><path d=\"M0 0\"/>")
+    assert toks.len() == 3u64
+    match toks[0u64] {
+        .StartTag(t) => assert t.name == "br" && t.self_closing
+        _ => assert false
+    }
+    match toks[1u64] {
+        .StartTag(t) => {
+            assert t.name == "img" && !t.self_closing
+            assert t.attrs.len() == 2u64
+            assert t.attrs[0u64].name == "src" && t.attrs[0u64].value == "a.png"
+            assert t.attrs[1u64].name == "alt" && t.attrs[1u64].value == "hi"
+        }
+        _ => assert false
+    }
+    match toks[2u64] {
+        .StartTag(t) => assert t.name == "path" && t.self_closing
+        _ => assert false
+    }
+}
+
+test "tokenizer: newline normalization CRLF and CR to LF" {
+    let toks = tokenize("a\r\nb\rc\r\n\r\nd")
+    assert toks.len() == 1u64
+    assert toks[0u64] == .Characters("a\nb\nc\n\nd")
+}
+
+test "tokenizer: comments including abrupt closing, bang end, dashes, and bogus comments" {
+    let toks = tokenize("<!--hello--><!----><!--><!---><!-----><!--a--!><!--a--b--><!--a--!b-->")
+    assert toks.len() == 8u64
+    assert toks[0u64] == .Comment("hello")
+    assert toks[1u64] == .Comment("")
+    assert toks[2u64] == .Comment("")
+    assert toks[3u64] == .Comment("")
+    assert toks[4u64] == .Comment("-")
+    assert toks[5u64] == .Comment("a")
+    assert toks[6u64] == .Comment("a--b")
+    assert toks[7u64] == .Comment("a--!b")
+
+    let bogus = tokenize("<?xml version=\"1.0\"?></></123><!invalid>")
+    assert bogus.len() == 3u64
+    assert bogus[0u64] == .Comment("?xml version=\"1.0\"?")
+    assert bogus[1u64] == .Comment("123")
+    assert bogus[2u64] == .Comment("invalid")
+}
+
+test "tokenizer: DOCTYPE forms and force_quirks" {
+    let t1 = tokenize("<!DOCTYPE html>")
+    assert t1.len() == 1u64
+    assert t1[0u64] == .Doctype(DoctypeToken {
+        name: .Some("html")
+        public_id: .None
+        system_id: .None
+        force_quirks: false
+    })
+
+    let t2 = tokenize("<!doctype HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" 'http://www.w3.org/TR/html4/strict.dtd'>")
+    assert t2.len() == 1u64
+    assert t2[0u64] == .Doctype(DoctypeToken {
+        name: .Some("html")
+        public_id: .Some("-//W3C//DTD HTML 4.01//EN")
+        system_id: .Some("http://www.w3.org/TR/html4/strict.dtd")
+        force_quirks: false
+    })
+
+    let t3 = tokenize("<!DOCTYPE html SYSTEM \"about:legacy-compat\">")
+    assert t3.len() == 1u64
+    assert t3[0u64] == .Doctype(DoctypeToken {
+        name: .Some("html")
+        public_id: .None
+        system_id: .Some("about:legacy-compat")
+        force_quirks: false
+    })
+
+    let t4 = tokenize("<!DOCTYPE>")
+    assert t4.len() == 1u64
+    assert t4[0u64] == .Doctype(DoctypeToken {
+        name: .None
+        public_id: .None
+        system_id: .None
+        force_quirks: true
+    })
+}
+
+test "tokenizer: RCDATA, RAWTEXT, ScriptData escaped & double-escaped, and PLAINTEXT" {
+    // RCDATA: decodes entities, ignores inner tags, checks end-tag boundary
+    let tok1 = Tokenizer.new("a &amp; <b>c</b> </titlex> </TITLE>after")
+    tok1.set_last_start_tag("title")
+    tok1.set_state(.Rcdata)
+    assert tok1.next_token() == .Characters("a & <b>c</b> </titlex> ")
+    match tok1.next_token() {
+        .EndTag(t) => assert t.name == "title"
+        _ => assert false
+    }
+    assert tok1.next_token() == .Characters("after")
+    assert tok1.next_token() == .Eof
+
+    // RAWTEXT: does NOT decode entities
+    let tok2 = Tokenizer.new("div > p &amp; </stylex></style>")
+    tok2.set_last_start_tag("style")
+    tok2.set_state(.Rawtext)
+    assert tok2.next_token() == .Characters("div > p &amp; </stylex>")
+    match tok2.next_token() {
+        .EndTag(t) => assert t.name == "style"
+        _ => assert false
+    }
+
+    // ScriptData double-escaped: <!-- <script></script> --> does NOT terminate outer <script>
+    let tok3 = Tokenizer.new("var a = '<!-- <script></script> -->';</script>")
+    tok3.set_last_start_tag("script")
+    tok3.set_state(.ScriptData)
+    assert tok3.next_token() == .Characters("var a = '<!-- <script></script> -->';")
+    match tok3.next_token() {
+        .EndTag(t) => assert t.name == "script"
+        _ => assert false
+    }
+
+    // ScriptData abrupt escaped comment <!--> exits escaped state immediately
+    let tok4 = Tokenizer.new("<!--><script></script>")
+    tok4.set_last_start_tag("script")
+    tok4.set_state(.ScriptData)
+    assert tok4.next_token() == .Characters("<!--><script>")
+    match tok4.next_token() {
+        .EndTag(t) => assert t.name == "script"
+        _ => assert false
+    }
+
+    // PLAINTEXT consumes everything to EOF
+    let tok5 = Tokenizer.new("<b>hi</b></plaintext>")
+    tok5.set_state(.Plaintext)
+    assert tok5.next_token() == .Characters("<b>hi</b></plaintext>")
+    assert tok5.next_token() == .Eof
+}
+
+test "tokenizer: CDATA in HTML (bogus comment) vs foreign content (characters)" {
+    let html_toks = tokenize("<![CDATA[hello world]]>")
+    assert html_toks.len() == 1u64
+    assert html_toks[0u64] == .Comment("[CDATA[hello world]]")
+
+    // Bogus comment in HTML stops at the first '>' per WHATWG §13.2.5.41
+    let html_gt = tokenize("<![CDATA[hello <world>]]>")
+    assert html_gt.len() == 2u64
+    assert html_gt[0u64] == .Comment("[CDATA[hello <world")
+    assert html_gt[1u64] == .Characters("]]>")
+
+    let tok = Tokenizer.new("<![CDATA[hello <world> &amp;]]>")
+    tok.set_in_foreign_content(true)
+    assert tok.next_token() == .Characters("hello <world> &amp;")
+    assert tok.next_token() == .Eof
+}
+
+test "tokenizer: edge cases at EOF and non-tag less-than" {
+    let t1 = tokenize("a < b && c <123")
+    assert t1.len() == 5u64
+    assert t1[0u64] == .Characters("a ")
+    assert t1[1u64] == .Characters("<")
+    assert t1[2u64] == .Characters(" b && c ")
+    assert t1[3u64] == .Characters("<")
+    assert t1[4u64] == .Characters("123")
+
+    let t2 = tokenize("hi<")
+    assert t2.len() == 2u64
+    assert t2[0u64] == .Characters("hi")
+    assert t2[1u64] == .Characters("<")
+
+    let t3 = tokenize("hi</")
+    assert t3.len() == 2u64
+    assert t3[0u64] == .Characters("hi")
+    assert t3[1u64] == .Characters("</")
+
+    // Incomplete start tag at EOF is discarded
+    let t4 = tokenize("hi<div class=\"unclosed")
+    assert t4.len() == 1u64
+    assert t4[0u64] == .Characters("hi")
+}

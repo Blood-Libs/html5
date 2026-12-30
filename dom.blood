@@ -1,0 +1,1008 @@
+/// Flat-Arena HTML5 DOM representation (`Document`, `Node`, `NodeId`, `NodeData`, `Attr`)
+/// with zero-RC `u32` handles, intrusive sibling/parent links, contiguous attribute storage,
+/// text-node coalescing, and stack-safe iterative traversal & query APIs.
+namespace html5
+
+/// Compact 4-byte handle into `Document.nodes`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    pub id: u32
+}
+
+/// Constructs a `NodeId` from a raw 32-bit arena index.
+pub fn NodeId.new(id: u32) -> NodeId {
+    NodeId { id }
+}
+
+/// Returns the root `Document` node handle (`0`).
+pub fn NodeId.root() -> NodeId {
+    NodeId { id: 0u32 }
+}
+
+/// Returns the raw `u32` index.
+pub fn NodeId.raw(n: NodeId) -> u32 {
+    n.id
+}
+
+/// Returns the `u64` slice index into `Document.nodes`.
+pub fn NodeId.index(n: NodeId) -> u64 {
+    n.id.to_u64()
+}
+
+/// Markup namespace of an element node.
+@derive(Copy, Eq, Hash, Show)
+pub enum Namespace {
+    Html
+    Svg
+    MathMl
+}
+
+/// WHATWG document quirks mode determined from DOCTYPE and parser state.
+@derive(Copy, Eq, Hash, Show)
+pub enum QuirksMode {
+    NoQuirks
+    LimitedQuirks
+    Quirks
+}
+
+/// Element attribute stored in the flat `Document.attrs` arena.
+@derive(Eq, Show)
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+/// Payload variant of an arena `Node`.
+@derive(Eq, Show)
+pub enum NodeData {
+    Document
+    Doctype { name: str, public_id: str, system_id: str }
+    Element { ns: Namespace, tag: str, attr_start: u32, attr_len: u32 }
+    Text { text: str }
+    Comment { text: str }
+}
+
+/// Arena node with intrusive `Option<NodeId>` tree links (no pointers, no Rc/RefCell).
+@derive(Eq, Show)
+pub struct Node {
+    pub data: NodeData
+    pub parent: Option<NodeId>
+    pub first_child: Option<NodeId>
+    pub last_child: Option<NodeId>
+    pub prev_sibling: Option<NodeId>
+    pub next_sibling: Option<NodeId>
+}
+
+/// Configuration options for HTML5 parsing and anti-DoS resource limits.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Maximum open-element nesting depth (default `512`, matching Gecko/Blink/html5ever).
+    pub max_depth: u64 = 512u64
+    /// Maximum number of arena nodes allocated before safely dropping further allocations.
+    pub max_nodes: u64 = 1000000u64
+    /// Whether `<noscript>` is treated as raw text (true, matching browsers with JS enabled).
+    pub scripting_enabled: bool = true
+    /// Whether input is parsed as an `iframe srcdoc` document (affects quirks heuristics).
+    pub iframe_srcdoc: bool = false
+    /// Whether to omit the `Doctype` node from the constructed DOM.
+    pub drop_doctype: bool = false
+    /// Whether to record human-readable parse error diagnostics in `Document.errors`.
+    pub collect_errors: bool = false
+}
+
+/// Flat-arena HTML5 DOM document. Node `0` is always the `Document` root.
+pub struct Document {
+    pub nodes: Vec<Node>
+    pub attrs: Vec<Attr>
+    pub quirks_mode: QuirksMode
+    pub errors: Vec<str>
+    priv max_nodes: u64
+    priv node_limit_hit: bool
+}
+
+/// Shared ASCII HTML whitespace predicate (`\t`, `\n`, `\x0C`, `\r`, ` `).
+@inline
+priv fn is_html_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+/// ASCII case-insensitive equality between two strings.
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ab.len {
+        let ca = ab[i]
+        let cb = bb[i]
+        if ca != cb {
+            let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+            let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+            if la != lb {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// ASCII case-insensitive prefix test (`haystack` starts with lowercase `prefix`).
+priv fn ascii_starts_with_ci(haystack: str, prefix_lower: str) -> bool {
+    let hb: [u8] = haystack
+    let pb: [u8] = prefix_lower
+    if hb.len < pb.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pb.len {
+        let c = hb[i]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != pb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// ASCII lowercasing with fast zero-work copy if already lowercase.
+priv fn ascii_to_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len
+    let has_upper = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b >= 65u8 && b <= 90u8 {
+            has_upper = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b = bytes[j]
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        j += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Returns whether a string contains only ASCII HTML whitespace.
+priv fn is_all_html_ws(s: str) -> bool {
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if !is_html_ws(bytes[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Creates a new empty `Document` with root node `0`.
+pub fn Document.new() -> Document {
+    Document.with_capacity(64u64, 1000000u64)
+}
+
+/// Creates a new empty `Document` with pre-allocated node capacity and a node limit.
+pub fn Document.with_capacity(node_cap: u64, max_nodes: u64) -> Document {
+    let cap = if node_cap < 8u64 { 8u64 } else { node_cap }
+    let nodes = Vec.with_capacity<Node>(cap)
+    nodes.push(Node {
+        data: .Document
+        parent: .None
+        first_child: .None
+        last_child: .None
+        prev_sibling: .None
+        next_sibling: .None
+    })
+    let eff_max = if max_nodes < 16u64 { 16u64 } else { max_nodes }
+    Document {
+        nodes
+        attrs: Vec.with_capacity<Attr>(cap)
+        quirks_mode: .NoQuirks
+        errors: []
+        max_nodes: eff_max
+        node_limit_hit: false
+    }
+}
+
+/// Returns the root `Document` node id (`NodeId { id: 0 }`).
+pub fn Document.root(doc: Document) -> NodeId {
+    let _ = doc
+    NodeId { id: 0u32 }
+}
+
+/// Returns the total number of allocated nodes in the arena (including root `0`).
+pub fn Document.node_count(doc: Document) -> u64 {
+    doc.nodes.len()
+}
+
+/// Returns whether parsing hit the configured `ParseOptions.max_nodes` limit.
+pub fn Document.hit_node_limit(doc: Document) -> bool {
+    doc.node_limit_hit
+}
+
+/// Returns a read-only view of the node at `id`, if valid.
+pub fn Document.node(doc: Document, id: NodeId) -> Option<view Node> {
+    doc.nodes.get_view(id.id.to_u64())
+}
+
+/// Returns whether `id` refers to an `Element` node.
+pub fn Document.is_element(doc: Document, id: NodeId) -> bool {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return false
+    }
+    doc.nodes[idx].data is .Element { .. }
+}
+
+/// Returns whether `id` refers to a `Text` node.
+pub fn Document.is_text(doc: Document, id: NodeId) -> bool {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return false
+    }
+    doc.nodes[idx].data is .Text { .. }
+}
+
+/// Returns whether `id` refers to a `Comment` node.
+pub fn Document.is_comment(doc: Document, id: NodeId) -> bool {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return false
+    }
+    doc.nodes[idx].data is .Comment { .. }
+}
+
+/// Returns whether `id` refers to a `Doctype` node.
+pub fn Document.is_doctype(doc: Document, id: NodeId) -> bool {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return false
+    }
+    doc.nodes[idx].data is .Doctype { .. }
+}
+
+/// Returns the tag name of an element node as a zero-copy `view str`.
+pub fn Document.tag_name(doc: Document, id: NodeId) -> Option<view str> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    match doc.nodes[idx].data {
+        .Element { tag, .. } => .Some(tag)
+        _ => .None
+    }
+}
+
+/// Returns the namespace of an element node.
+pub fn Document.namespace(doc: Document, id: NodeId) -> Option<Namespace> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    match doc.nodes[idx].data {
+        .Element { ns, .. } => .Some(ns)
+        _ => .None
+    }
+}
+
+/// Returns the string payload of a `Text` or `Comment` node as a zero-copy `view str`.
+pub fn Document.text_value(doc: Document, id: NodeId) -> Option<view str> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    match doc.nodes[idx].data {
+        .Text { text } => .Some(text)
+        .Comment { text } => .Some(text)
+        _ => .None
+    }
+}
+
+/// Returns a zero-copy slice of attributes belonging to `id` (empty for non-elements).
+pub fn Document.attrs_of(doc: Document, id: NodeId) -> [Attr] {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return doc.attrs.view_of()[0u64..0u64]
+    }
+    match doc.nodes[idx].data {
+        .Element { attr_start, attr_len, .. } => {
+            let s = attr_start.to_u64()
+            let e = s + attr_len.to_u64()
+            if e <= doc.attrs.len() {
+                doc.attrs.view_of()[s..e]
+            } else {
+                doc.attrs.view_of()[0u64..0u64]
+            }
+        }
+        _ => doc.attrs.view_of()[0u64..0u64]
+    }
+}
+
+/// Looks up an attribute on element `id` by name (ASCII case-insensitive for HTML elements,
+/// exact match for foreign elements), returning a zero-copy `view str`.
+pub fn Document.get_attr(doc: Document, id: NodeId, name: str) -> Option<view str> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    match doc.nodes[idx].data {
+        .Element { ns, attr_start, attr_len, .. } => {
+            let s = attr_start.to_u64()
+            let e = s + attr_len.to_u64()
+            let is_html = ns == .Html
+            let i = s
+            while i < e && i < doc.attrs.len() {
+                let matched = if is_html {
+                    ascii_eq_ci(doc.attrs[i].name, name)
+                } else {
+                    doc.attrs[i].name == name
+                }
+                if matched {
+                    return .Some(doc.attrs[i].value)
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Returns whether element `id` has an attribute named `name`.
+pub fn Document.has_attr(doc: Document, id: NodeId, name: str) -> bool {
+    doc.get_attr(id, name).is_some()
+}
+
+/// Zero-allocation check whether `class` attribute on `id` contains the whitespace-delimited
+/// class token `cls`.
+pub fn Document.has_class(doc: Document, id: NodeId, cls: str) -> bool {
+    if cls.is_empty() {
+        return false
+    }
+    let .Some(val) = doc.get_attr(id, "class") else {
+        return false
+    }
+    let vb: [u8] = val
+    let cb: [u8] = cls
+    let vn = vb.len
+    let cn = cb.len
+    let i: u64 = 0u64
+    while i < vn {
+        while i < vn && is_html_ws(vb[i]) {
+            i += 1u64
+        }
+        let start = i
+        while i < vn && !is_html_ws(vb[i]) {
+            i += 1u64
+        }
+        if i - start == cn {
+            let ok = true
+            let k: u64 = 0u64
+            while k < cn {
+                if vb[start + k] != cb[k] {
+                    ok = false
+                    break
+                }
+                k += 1u64
+            }
+            if ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns the parent node of `id`, if any.
+pub fn Document.parent(doc: Document, id: NodeId) -> Option<NodeId> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    doc.nodes[idx].parent
+}
+
+/// Returns the first child of `id`, if any.
+pub fn Document.first_child(doc: Document, id: NodeId) -> Option<NodeId> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    doc.nodes[idx].first_child
+}
+
+/// Returns the last child of `id`, if any.
+pub fn Document.last_child(doc: Document, id: NodeId) -> Option<NodeId> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    doc.nodes[idx].last_child
+}
+
+/// Returns the previous sibling of `id`, if any.
+pub fn Document.prev_sibling(doc: Document, id: NodeId) -> Option<NodeId> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    doc.nodes[idx].prev_sibling
+}
+
+/// Returns the next sibling of `id`, if any.
+pub fn Document.next_sibling(doc: Document, id: NodeId) -> Option<NodeId> {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return .None
+    }
+    doc.nodes[idx].next_sibling
+}
+
+/// Returns all direct children of `id` in document order.
+pub fn Document.children(doc: Document, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let cur = doc.first_child(id)
+    while cur is .Some(cid) {
+        out.push(cid)
+        cur = doc.next_sibling(cid)
+    }
+    out
+}
+
+/// Returns all direct element children of `id` in document order.
+pub fn Document.element_children(doc: Document, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let cur = doc.first_child(id)
+    while cur is .Some(cid) {
+        if doc.is_element(cid) {
+            out.push(cid)
+        }
+        cur = doc.next_sibling(cid)
+    }
+    out
+}
+
+/// Returns all descendants of `id` (excluding `id` itself) in pre-order document traversal.
+/// Iterative and stack-safe for arbitrary nesting depth.
+pub fn Document.descendants(doc: Document, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let cur = doc.first_child(id)
+    while cur is .Some(cid) {
+        out.push(cid)
+        if doc.first_child(cid) is .Some(fc) {
+            cur = .Some(fc)
+        } else {
+            let next: Option<NodeId> = .None
+            let walk = cid
+            while walk != id {
+                if doc.next_sibling(walk) is .Some(ns) {
+                    next = .Some(ns)
+                    break
+                }
+                let .Some(p) = doc.parent(walk) else {
+                    break
+                }
+                walk = p
+            }
+            cur = next
+        }
+    }
+    out
+}
+
+/// Returns the concatenated `textContent` of `id`: for `Text`/`Comment` nodes returns their
+/// text; for `Document`/`Element` nodes concatenates all descendant `Text` nodes in tree order.
+pub fn Document.text_content(doc: Document, id: NodeId) -> str {
+    let idx = id.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return ""
+    }
+    match doc.nodes[idx].data {
+        .Text { text } => return text.clone()
+        .Comment { text } => return text.clone()
+        .Doctype { .. } => return ""
+        _ => ()
+    }
+    let out = std.text.Builder.new()
+    let cur = doc.first_child(id)
+    while cur is .Some(cid) {
+        let cidx = cid.id.to_u64()
+        match doc.nodes[cidx].data {
+            .Text { text } => out.push_str(text)
+            _ => ()
+        }
+        if doc.first_child(cid) is .Some(fc) {
+            cur = .Some(fc)
+        } else {
+            let next: Option<NodeId> = .None
+            let walk = cid
+            while walk != id {
+                if doc.next_sibling(walk) is .Some(ns) {
+                    next = .Some(ns)
+                    break
+                }
+                let .Some(p) = doc.parent(walk) else {
+                    break
+                }
+                walk = p
+            }
+            cur = next
+        }
+    }
+    out.finish()
+}
+
+/// Finds the first element in document order whose `id` attribute equals `id_attr`.
+pub fn Document.get_element_by_id(doc: Document, id_attr: str) -> Option<NodeId> {
+    if id_attr.is_empty() {
+        return .None
+    }
+    let root = doc.root()
+    let cur = doc.first_child(root)
+    while cur is .Some(cid) {
+        if doc.get_attr(cid, "id") is .Some(val) {
+            if val == id_attr {
+                return .Some(cid)
+            }
+        }
+        if doc.first_child(cid) is .Some(fc) {
+            cur = .Some(fc)
+        } else {
+            let next: Option<NodeId> = .None
+            let walk = cid
+            while walk != root {
+                if doc.next_sibling(walk) is .Some(ns) {
+                    next = .Some(ns)
+                    break
+                }
+                let .Some(p) = doc.parent(walk) else {
+                    break
+                }
+                walk = p
+            }
+            cur = next
+        }
+    }
+    .None
+}
+
+/// Finds all elements in document order matching `tag` (`"*"` matches all elements;
+/// HTML element names match ASCII case-insensitively).
+pub fn Document.get_elements_by_tag_name(doc: Document, tag: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let wildcard = tag == "*"
+    let root = doc.root()
+    let cur = doc.first_child(root)
+    while cur is .Some(cid) {
+        match doc.nodes[cid.id.to_u64()].data {
+            .Element { ns, tag: etag, .. } => {
+                let matched = if wildcard {
+                    true
+                } else if ns == .Html {
+                    ascii_eq_ci(etag, tag)
+                } else {
+                    etag == tag
+                }
+                if matched {
+                    out.push(cid)
+                }
+            }
+            _ => ()
+        }
+        if doc.first_child(cid) is .Some(fc) {
+            cur = .Some(fc)
+        } else {
+            let next: Option<NodeId> = .None
+            let walk = cid
+            while walk != root {
+                if doc.next_sibling(walk) is .Some(ns) {
+                    next = .Some(ns)
+                    break
+                }
+                let .Some(p) = doc.parent(walk) else {
+                    break
+                }
+                walk = p
+            }
+            cur = next
+        }
+    }
+    out
+}
+
+/// Finds all elements in document order that have class token `cls`.
+pub fn Document.get_elements_by_class_name(doc: Document, cls: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    if cls.is_empty() {
+        return out
+    }
+    let root = doc.root()
+    let cur = doc.first_child(root)
+    while cur is .Some(cid) {
+        if doc.has_class(cid, cls) {
+            out.push(cid)
+        }
+        if doc.first_child(cid) is .Some(fc) {
+            cur = .Some(fc)
+        } else {
+            let next: Option<NodeId> = .None
+            let walk = cid
+            while walk != root {
+                if doc.next_sibling(walk) is .Some(ns) {
+                    next = .Some(ns)
+                    break
+                }
+                let .Some(p) = doc.parent(walk) else {
+                    break
+                }
+                walk = p
+            }
+            cur = next
+        }
+    }
+    out
+}
+
+/// Returns the root `<html>` element child of the document, if present.
+pub fn Document.html_element(doc: Document) -> Option<NodeId> {
+    let cur = doc.first_child(doc.root())
+    while cur is .Some(cid) {
+        match doc.nodes[cid.id.to_u64()].data {
+            .Element { ns: .Html, tag, .. } if tag == "html" => return .Some(cid)
+            _ => ()
+        }
+        cur = doc.next_sibling(cid)
+    }
+    .None
+}
+
+/// Returns the `<head>` element child of `<html>`, if present.
+pub fn Document.head(doc: Document) -> Option<NodeId> {
+    let .Some(html) = doc.html_element() else {
+        return .None
+    }
+    let cur = doc.first_child(html)
+    while cur is .Some(cid) {
+        match doc.nodes[cid.id.to_u64()].data {
+            .Element { ns: .Html, tag, .. } if tag == "head" => return .Some(cid)
+            _ => ()
+        }
+        cur = doc.next_sibling(cid)
+    }
+    .None
+}
+
+/// Returns the `<body>` element child of `<html>`, if present.
+pub fn Document.body(doc: Document) -> Option<NodeId> {
+    let .Some(html) = doc.html_element() else {
+        return .None
+    }
+    let cur = doc.first_child(html)
+    while cur is .Some(cid) {
+        match doc.nodes[cid.id.to_u64()].data {
+            .Element { ns: .Html, tag, .. } if tag == "body" => return .Some(cid)
+            _ => ()
+        }
+        cur = doc.next_sibling(cid)
+    }
+    .None
+}
+
+/// Returns the text content of the first `<title>` element in the document, if present.
+pub fn Document.title(doc: Document) -> Option<str> {
+    let titles = doc.get_elements_by_tag_name("title")
+    if titles.is_empty() {
+        return .None
+    }
+    .Some(doc.text_content(titles[0u64]))
+}
+
+// --- Internal arena construction & tree mutation helpers (shared within namespace html5) ---
+
+priv fn dom_alloc_node(mut doc: Document, move data: NodeData) -> Option<NodeId> {
+    if doc.nodes.len() >= doc.max_nodes {
+        doc.node_limit_hit = true
+        return .None
+    }
+    let id = doc.nodes.len().to_u32()
+    doc.nodes.push(Node {
+        data: move data
+        parent: .None
+        first_child: .None
+        last_child: .None
+        prev_sibling: .None
+        next_sibling: .None
+    })
+    .Some(NodeId { id })
+}
+
+priv fn dom_alloc_element(
+    mut doc: Document,
+    ns: Namespace,
+    move tag: str,
+    move attrs: Vec<Attr>
+) -> Option<NodeId> {
+    if doc.nodes.len() >= doc.max_nodes {
+        doc.node_limit_hit = true
+        return .None
+    }
+    let attr_start = doc.attrs.len().to_u32()
+    let attr_len = attrs.len().to_u32()
+    for a in move attrs {
+        doc.attrs.push(move a)
+    }
+    dom_alloc_node(mut doc, .Element { ns, tag: move tag, attr_start, attr_len })
+}
+
+priv fn dom_alloc_text(mut doc: Document, move text: str) -> Option<NodeId> {
+    dom_alloc_node(mut doc, .Text { text: move text })
+}
+
+priv fn dom_alloc_comment(mut doc: Document, move text: str) -> Option<NodeId> {
+    dom_alloc_node(mut doc, .Comment { text: move text })
+}
+
+priv fn dom_alloc_doctype(
+    mut doc: Document,
+    move name: str,
+    move public_id: str,
+    move system_id: str
+) -> Option<NodeId> {
+    dom_alloc_node(mut doc, .Doctype { name: move name, public_id: move public_id, system_id: move system_id })
+}
+
+/// Detaches `node` from its current parent and sibling links (if attached).
+priv fn dom_detach(mut doc: Document, node: NodeId) {
+    let idx = node.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return
+    }
+    let parent_opt = doc.nodes[idx].parent
+    let prev_opt = doc.nodes[idx].prev_sibling
+    let next_opt = doc.nodes[idx].next_sibling
+
+    if prev_opt is .Some(prev) {
+        doc.nodes[prev.id.to_u64()].next_sibling = next_opt
+    } else if parent_opt is .Some(p) {
+        doc.nodes[p.id.to_u64()].first_child = next_opt
+    }
+
+    if next_opt is .Some(next) {
+        doc.nodes[next.id.to_u64()].prev_sibling = prev_opt
+    } else if parent_opt is .Some(p) {
+        doc.nodes[p.id.to_u64()].last_child = prev_opt
+    }
+
+    doc.nodes[idx].parent = .None
+    doc.nodes[idx].prev_sibling = .None
+    doc.nodes[idx].next_sibling = .None
+}
+
+/// Appends `child` as the last child of `parent` (detaching `child` first if already attached).
+priv fn dom_append_child(mut doc: Document, parent: NodeId, child: NodeId) {
+    let pidx = parent.id.to_u64()
+    let cidx = child.id.to_u64()
+    if pidx >= doc.nodes.len() || cidx >= doc.nodes.len() || parent == child {
+        return
+    }
+    if doc.nodes[cidx].parent.is_some() {
+        dom_detach(mut doc, child)
+    }
+    let old_last = doc.nodes[pidx].last_child
+    doc.nodes[cidx].parent = .Some(parent)
+    doc.nodes[cidx].prev_sibling = old_last
+    doc.nodes[cidx].next_sibling = .None
+    if old_last is .Some(last) {
+        doc.nodes[last.id.to_u64()].next_sibling = .Some(child)
+    } else {
+        doc.nodes[pidx].first_child = .Some(child)
+    }
+    doc.nodes[pidx].last_child = .Some(child)
+}
+
+/// Appends `text` to `parent`, coalescing into the last child if it is already a `Text` node.
+priv fn dom_append_text(mut doc: Document, parent: NodeId, move text: str) {
+    if text.is_empty() {
+        return
+    }
+    let pidx = parent.id.to_u64()
+    if pidx >= doc.nodes.len() {
+        return
+    }
+    if doc.nodes[pidx].last_child is .Some(last) {
+        let lidx = last.id.to_u64()
+        if doc.nodes[lidx].data is .Text { .. } {
+            let old = std.mem.replace(mut doc.nodes[lidx].data, .Document)
+            match move old {
+                .Text { text: existing } => {
+                    let merged = move existing
+                    merged.push(text)
+                    doc.nodes[lidx].data = .Text { text: move merged }
+                    return
+                }
+                other => {
+                    doc.nodes[lidx].data = move other
+                }
+            }
+        }
+    }
+    if dom_alloc_text(mut doc, move text) is .Some(tid) {
+        dom_append_child(mut doc, parent, tid)
+    }
+}
+
+/// Inserts `new_node` immediately before `sibling` under `sibling`'s parent.
+priv fn dom_insert_before(mut doc: Document, sibling: NodeId, new_node: NodeId) {
+    let sidx = sibling.id.to_u64()
+    let nidx = new_node.id.to_u64()
+    if sidx >= doc.nodes.len() || nidx >= doc.nodes.len() || sibling == new_node {
+        return
+    }
+    let .Some(parent) = doc.nodes[sidx].parent else {
+        return
+    }
+    if doc.nodes[nidx].parent.is_some() {
+        dom_detach(mut doc, new_node)
+    }
+    let prev_opt = doc.nodes[sidx].prev_sibling
+    doc.nodes[nidx].parent = .Some(parent)
+    doc.nodes[nidx].prev_sibling = prev_opt
+    doc.nodes[nidx].next_sibling = .Some(sibling)
+    doc.nodes[sidx].prev_sibling = .Some(new_node)
+    if prev_opt is .Some(prev) {
+        doc.nodes[prev.id.to_u64()].next_sibling = .Some(new_node)
+    } else {
+        doc.nodes[parent.id.to_u64()].first_child = .Some(new_node)
+    }
+}
+
+/// Inserts `text` immediately before `sibling`, coalescing into `sibling.prev_sibling` if it is `Text`.
+priv fn dom_insert_text_before(mut doc: Document, sibling: NodeId, move text: str) {
+    if text.is_empty() {
+        return
+    }
+    let sidx = sibling.id.to_u64()
+    if sidx >= doc.nodes.len() {
+        return
+    }
+    if doc.nodes[sidx].prev_sibling is .Some(prev) {
+        let pidx = prev.id.to_u64()
+        if doc.nodes[pidx].data is .Text { .. } {
+            let old = std.mem.replace(mut doc.nodes[pidx].data, .Document)
+            match move old {
+                .Text { text: existing } => {
+                    let merged = move existing
+                    merged.push(text)
+                    doc.nodes[pidx].data = .Text { text: move merged }
+                    return
+                }
+                other => {
+                    doc.nodes[pidx].data = move other
+                }
+            }
+        }
+    }
+    if dom_alloc_text(mut doc, move text) is .Some(tid) {
+        dom_insert_before(mut doc, sibling, tid)
+    }
+}
+
+/// Moves all children of `from_parent` in order to the end of `to_parent`.
+priv fn dom_reparent_children(mut doc: Document, from_parent: NodeId, to_parent: NodeId) {
+    if from_parent == to_parent {
+        return
+    }
+    let fidx = from_parent.id.to_u64()
+    if fidx >= doc.nodes.len() {
+        return
+    }
+    let cur = doc.nodes[fidx].first_child
+    while cur is .Some(cid) {
+        let next = doc.nodes[cid.id.to_u64()].next_sibling
+        dom_append_child(mut doc, to_parent, cid)
+        cur = next
+    }
+}
+
+/// Adds any attributes from `extra` whose names are not already present on element `elem`.
+priv fn dom_add_attrs_if_missing(mut doc: Document, elem: NodeId, move extra: Vec<Attr>) {
+    if extra.is_empty() {
+        return
+    }
+    let idx = elem.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return
+    }
+    let elem_ns = Namespace.Html
+    let elem_tag = ""
+    let old_start: u64 = 0u64
+    let old_len: u64 = 0u64
+    let is_elem = false
+    match doc.nodes[idx].data {
+        .Element { ns, tag, attr_start, attr_len } => {
+            elem_ns = ns
+            elem_tag = tag.clone()
+            old_start = attr_start.to_u64()
+            old_len = attr_len.to_u64()
+            is_elem = true
+        }
+        _ => ()
+    }
+    if !is_elem {
+        return
+    }
+    // Filter to genuinely missing attributes.
+    let to_add: Vec<Attr> = []
+    for a in move extra {
+        let exists = false
+        let i = old_start
+        let old_end = old_start + old_len
+        while i < old_end && i < doc.attrs.len() {
+            if doc.attrs[i].name == a.name {
+                exists = true
+                break
+            }
+            i += 1u64
+        }
+        if !exists {
+            let dup_in_add = for b in to_add {
+                if b.name == a.name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup_in_add {
+                to_add.push(move a)
+            }
+        }
+    }
+    if to_add.is_empty() {
+        return
+    }
+    let new_start: u64 = 0u64
+    let new_len: u64 = old_len + to_add.len()
+    if old_len == 0u64 {
+        new_start = doc.attrs.len()
+    } else if old_start + old_len == doc.attrs.len() {
+        new_start = old_start
+    } else {
+        // Relocate existing attributes to the end of the flat arena.
+        new_start = doc.attrs.len()
+        let copied: Vec<Attr> = Vec.with_capacity<Attr>(old_len)
+        let i = old_start
+        let old_end = old_start + old_len
+        while i < old_end && i < doc.attrs.len() {
+            copied.push(doc.attrs[i].clone())
+            i += 1u64
+        }
+        for c in move copied {
+            doc.attrs.push(move c)
+        }
+    }
+    for a in move to_add {
+        doc.attrs.push(move a)
+    }
+    doc.nodes[idx].data = .Element {
+        ns: elem_ns
+        tag: move elem_tag
+        attr_start: new_start.to_u32()
+        attr_len: new_len.to_u32()
+    }
+}

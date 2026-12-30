@@ -1,0 +1,402 @@
+/// WHATWG HTML5 tag classification sets, DOCTYPE quirks-mode detection tables,
+/// and SVG/MathML/foreign tag & attribute case-adjustment tables.
+namespace html5
+
+/// Official WHATWG quirky DOCTYPE public identifier prefixes (all lowercase).
+priv const QUIRKY_PUBLIC_PREFIXES: [str; 55] = [
+    "-//advasoft ltd//dtd html 3.0 aswedit + extensions//"
+    "-//as//dtd html 3.0 aswedit + extensions//"
+    "-//ietf//dtd html 2.0 level 1//"
+    "-//ietf//dtd html 2.0 level 2//"
+    "-//ietf//dtd html 2.0 strict level 1//"
+    "-//ietf//dtd html 2.0 strict level 2//"
+    "-//ietf//dtd html 2.0 strict//"
+    "-//ietf//dtd html 2.0//"
+    "-//ietf//dtd html 2.1e//"
+    "-//ietf//dtd html 3.0//"
+    "-//ietf//dtd html 3.2 final//"
+    "-//ietf//dtd html 3.2//"
+    "-//ietf//dtd html 3//"
+    "-//ietf//dtd html level 0//"
+    "-//ietf//dtd html level 1//"
+    "-//ietf//dtd html level 2//"
+    "-//ietf//dtd html level 3//"
+    "-//ietf//dtd html strict level 0//"
+    "-//ietf//dtd html strict level 1//"
+    "-//ietf//dtd html strict level 2//"
+    "-//ietf//dtd html strict level 3//"
+    "-//ietf//dtd html strict//"
+    "-//ietf//dtd html//"
+    "-//metrius//dtd metrius presentational//"
+    "-//microsoft//dtd internet explorer 2.0 html strict//"
+    "-//microsoft//dtd internet explorer 2.0 html//"
+    "-//microsoft//dtd internet explorer 2.0 tables//"
+    "-//microsoft//dtd internet explorer 3.0 html strict//"
+    "-//microsoft//dtd internet explorer 3.0 html//"
+    "-//microsoft//dtd internet explorer 3.0 tables//"
+    "-//netscape comm. corp.//dtd html//"
+    "-//netscape comm. corp.//dtd strict html//"
+    "-//o'reilly and associates//dtd html 2.0//"
+    "-//o'reilly and associates//dtd html extended 1.0//"
+    "-//o'reilly and associates//dtd html extended relaxed 1.0//"
+    "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//"
+    "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//"
+    "-//spyglass//dtd html 2.0 extended//"
+    "-//sq//dtd html 2.0 hotmetal + extensions//"
+    "-//sun microsystems corp.//dtd hotjava html//"
+    "-//sun microsystems corp.//dtd hotjava strict html//"
+    "-//w3c//dtd html 3 1995-03-24//"
+    "-//w3c//dtd html 3.2 draft//"
+    "-//w3c//dtd html 3.2 final//"
+    "-//w3c//dtd html 3.2//"
+    "-//w3c//dtd html 3.2s draft//"
+    "-//w3c//dtd html 4.0 frameset//"
+    "-//w3c//dtd html 4.0 transitional//"
+    "-//w3c//dtd html experimental 19960712//"
+    "-//w3c//dtd html experimental 970421//"
+    "-//w3c//dtd w3 html//"
+    "-//w3o//dtd w3 html 3.0//"
+    "-//webtechs//dtd mozilla html 2.0//"
+    "-//webtechs//dtd mozilla html//"
+    "+//silmaril//dtd html pro v0r11 19970101//"
+]
+
+/// Computes `(is_parse_error, QuirksMode)` for a DOCTYPE token per WHATWG HTML §13.2.6.4.1.
+priv fn doctype_error_and_quirks(dt: DoctypeToken, iframe_srcdoc: bool) -> (bool, QuirksMode) {
+    let is_html_name = if dt.name is .Some(n) { n == "html" } else { false }
+    let has_pub = dt.public_id.is_some()
+    let has_sys = dt.system_id.is_some()
+
+    let valid_doctype = if !is_html_name {
+        false
+    } else if !has_pub && !has_sys {
+        true
+    } else if !has_pub && dt.system_id is .Some(s) {
+        s == "about:legacy-compat"
+    } else if dt.public_id is .Some(p) {
+        if !has_sys {
+            p == "-//W3C//DTD HTML 4.0//EN" || p == "-//W3C//DTD HTML 4.01//EN"
+        } else if dt.system_id is .Some(s) {
+            (p == "-//W3C//DTD HTML 4.0//EN" && s == "http://www.w3.org/TR/REC-html40/strict.dtd")
+                || (p == "-//W3C//DTD HTML 4.01//EN" && s == "http://www.w3.org/TR/html4/strict.dtd")
+                || (p == "-//W3C//DTD XHTML 1.0 Strict//EN" && s == "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd")
+                || (p == "-//W3C//DTD XHTML 1.1//EN" && s == "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd")
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    let err = !valid_doctype || dt.force_quirks
+
+    if dt.force_quirks || !is_html_name {
+        return (err, .Quirks)
+    }
+    if iframe_srcdoc {
+        return (err, .NoQuirks)
+    }
+
+    if dt.public_id is .Some(p) {
+        if ascii_eq_ci(p, "-//w3o//dtd w3 html strict 3.0//en//")
+            || ascii_eq_ci(p, "-/w3c/dtd html 4.0 transitional/en")
+            || ascii_eq_ci(p, "html")
+        {
+            return (err, .Quirks)
+        }
+        let i: u64 = 0u64
+        while i < 55u64 {
+            if ascii_starts_with_ci(p, QUIRKY_PUBLIC_PREFIXES[i]) {
+                return (err, .Quirks)
+            }
+            i += 1u64
+        }
+        if ascii_starts_with_ci(p, "-//w3c//dtd xhtml 1.0 frameset//")
+            || ascii_starts_with_ci(p, "-//w3c//dtd xhtml 1.0 transitional//")
+        {
+            return (err, .LimitedQuirks)
+        }
+        if ascii_starts_with_ci(p, "-//w3c//dtd html 4.01 frameset//")
+            || ascii_starts_with_ci(p, "-//w3c//dtd html 4.01 transitional//")
+        {
+            if has_sys {
+                return (err, .LimitedQuirks)
+            }
+            return (err, .Quirks)
+        }
+    }
+
+    if dt.system_id is .Some(s) {
+        if ascii_eq_ci(s, "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
+            return (err, .Quirks)
+        }
+    }
+
+    (err, .NoQuirks)
+}
+
+// --- WHATWG HTML5 Tag Classification Sets ---
+
+priv fn is_special_html_tag(tag: str) -> bool {
+    match tag {
+        "address" | "applet" | "area" | "article" | "aside" | "base" | "basefont" | "bgsound"
+        | "blockquote" | "body" | "br" | "button" | "caption" | "center" | "col" | "colgroup"
+        | "dd" | "details" | "dir" | "div" | "dl" | "dt" | "embed" | "fieldset" | "figcaption"
+        | "figure" | "footer" | "form" | "frame" | "frameset" | "h1" | "h2" | "h3" | "h4"
+        | "h5" | "h6" | "head" | "header" | "hgroup" | "hr" | "html" | "iframe" | "img"
+        | "input" | "isindex" | "li" | "link" | "listing" | "main" | "marquee" | "menu"
+        | "meta" | "nav" | "noembed" | "noframes" | "noscript" | "object" | "ol" | "p"
+        | "param" | "plaintext" | "pre" | "script" | "search" | "section" | "select" | "source"
+        | "style" | "summary" | "table" | "tbody" | "td" | "template" | "textarea" | "tfoot"
+        | "th" | "thead" | "title" | "tr" | "track" | "ul" | "wbr" | "xmp" => true
+        _ => false
+    }
+}
+
+priv fn is_mathml_text_integration_point(ns: Namespace, tag: str) -> bool {
+    if ns != .MathMl {
+        return false
+    }
+    match tag {
+        "mi" | "mo" | "mn" | "ms" | "mtext" => true
+        _ => false
+    }
+}
+
+priv fn is_svg_html_integration_point(ns: Namespace, tag: str) -> bool {
+    if ns != .Svg {
+        return false
+    }
+    match tag {
+        "foreignObject" | "desc" | "title" => true
+        _ => false
+    }
+}
+
+priv fn is_special_elem(ns: Namespace, tag: str) -> bool {
+    match ns {
+        .Html => is_special_html_tag(tag)
+        .MathMl => match tag {
+            "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml" => true
+            _ => false
+        }
+        .Svg => match tag {
+            "foreignObject" | "desc" | "title" => true
+            _ => false
+        }
+    }
+}
+
+priv fn is_default_scope_barrier(ns: Namespace, tag: str) -> bool {
+    match ns {
+        .Html => match tag {
+            "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object"
+            | "template" => true
+            _ => false
+        }
+        .MathMl => match tag {
+            "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml" => true
+            _ => false
+        }
+        .Svg => match tag {
+            "foreignObject" | "desc" | "title" => true
+            _ => false
+        }
+    }
+}
+
+priv fn is_list_item_scope_barrier(ns: Namespace, tag: str) -> bool {
+    if is_default_scope_barrier(ns, tag) {
+        return true
+    }
+    ns == .Html && (tag == "ol" || tag == "ul")
+}
+
+priv fn is_button_scope_barrier(ns: Namespace, tag: str) -> bool {
+    if is_default_scope_barrier(ns, tag) {
+        return true
+    }
+    ns == .Html && tag == "button"
+}
+
+priv fn is_table_scope_barrier(ns: Namespace, tag: str) -> bool {
+    ns == .Html && (tag == "html" || tag == "table" || tag == "template")
+}
+
+priv fn is_select_scope_barrier(ns: Namespace, tag: str) -> bool {
+    !(ns == .Html && (tag == "optgroup" || tag == "option"))
+}
+
+priv fn is_cursory_implied_end(ns: Namespace, tag: str) -> bool {
+    if ns != .Html {
+        return false
+    }
+    match tag {
+        "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc" => true
+        _ => false
+    }
+}
+
+priv fn is_thorough_implied_end(ns: Namespace, tag: str) -> bool {
+    if is_cursory_implied_end(ns, tag) {
+        return true
+    }
+    if ns != .Html {
+        return false
+    }
+    match tag {
+        "caption" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => true
+        _ => false
+    }
+}
+
+priv fn is_heading_tag(tag: str) -> bool {
+    match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true
+        _ => false
+    }
+}
+
+priv fn is_foreign_breakout_start_tag(tag: str) -> bool {
+    match tag {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl"
+        | "dt" | "em" | "embed" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr"
+        | "i" | "img" | "li" | "listing" | "menu" | "meta" | "nobr" | "ol" | "p" | "pre"
+        | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup" | "table"
+        | "tt" | "u" | "ul" | "var" => true
+        _ => false
+    }
+}
+
+// --- WHATWG Foreign Content Tag & Attribute Adjustments ---
+
+/// Adjusts lowercased SVG tag names to their canonical mixed-case SVG names per WHATWG §13.2.6.5.
+priv fn adjust_svg_tag_name(tag: str) -> str {
+    match tag {
+        "altglyph" => "altGlyph"
+        "altglyphdef" => "altGlyphDef"
+        "altglyphitem" => "altGlyphItem"
+        "animatecolor" => "animateColor"
+        "animatemotion" => "animateMotion"
+        "animatetransform" => "animateTransform"
+        "clippath" => "clipPath"
+        "feblend" => "feBlend"
+        "fecolormatrix" => "feColorMatrix"
+        "fecomponenttransfer" => "feComponentTransfer"
+        "fecomposite" => "feComposite"
+        "feconvolvematrix" => "feConvolveMatrix"
+        "fediffuselighting" => "feDiffuseLighting"
+        "fedisplacementmap" => "feDisplacementMap"
+        "fedistantlight" => "feDistantLight"
+        "fedropshadow" => "feDropShadow"
+        "feflood" => "feFlood"
+        "fefunca" => "feFuncA"
+        "fefuncb" => "feFuncB"
+        "fefuncg" => "feFuncG"
+        "fefuncr" => "feFuncR"
+        "fegaussianblur" => "feGaussianBlur"
+        "feimage" => "feImage"
+        "femerge" => "feMerge"
+        "femergenode" => "feMergeNode"
+        "femorphology" => "feMorphology"
+        "feoffset" => "feOffset"
+        "fepointlight" => "fePointLight"
+        "fespecularlighting" => "feSpecularLighting"
+        "fespotlight" => "feSpotLight"
+        "fetile" => "feTile"
+        "feturbulence" => "feTurbulence"
+        "foreignobject" => "foreignObject"
+        "glyphref" => "glyphRef"
+        "lineargradient" => "linearGradient"
+        "radialgradient" => "radialGradient"
+        "textpath" => "textPath"
+        _ => tag.clone()
+    }
+}
+
+/// Adjusts lowercased SVG attribute names to canonical mixed-case names per WHATWG §13.2.6.5.
+priv fn adjust_svg_attr_name(name: str) -> Option<str> {
+    match name {
+        "attributename" => .Some("attributeName")
+        "attributetype" => .Some("attributeType")
+        "basefrequency" => .Some("baseFrequency")
+        "baseprofile" => .Some("baseProfile")
+        "calcmode" => .Some("calcMode")
+        "clippathunits" => .Some("clipPathUnits")
+        "diffuseconstant" => .Some("diffuseConstant")
+        "edgemode" => .Some("edgeMode")
+        "filterunits" => .Some("filterUnits")
+        "glyphref" => .Some("glyphRef")
+        "gradienttransform" => .Some("gradientTransform")
+        "gradientunits" => .Some("gradientUnits")
+        "kernelmatrix" => .Some("kernelMatrix")
+        "kernelunitlength" => .Some("kernelUnitLength")
+        "keypoints" => .Some("keyPoints")
+        "keysplines" => .Some("keySplines")
+        "keytimes" => .Some("keyTimes")
+        "lengthadjust" => .Some("lengthAdjust")
+        "limitingconeangle" => .Some("limitingConeAngle")
+        "markerheight" => .Some("markerHeight")
+        "markerunits" => .Some("markerUnits")
+        "markerwidth" => .Some("markerWidth")
+        "maskcontentunits" => .Some("maskContentUnits")
+        "maskunits" => .Some("maskUnits")
+        "numoctaves" => .Some("numOctaves")
+        "pathlength" => .Some("pathLength")
+        "patterncontentunits" => .Some("patternContentUnits")
+        "patterntransform" => .Some("patternTransform")
+        "patternunits" => .Some("patternUnits")
+        "pointsatx" => .Some("pointsAtX")
+        "pointsaty" => .Some("pointsAtY")
+        "pointsatz" => .Some("pointsAtZ")
+        "preservealpha" => .Some("preserveAlpha")
+        "preserveaspectratio" => .Some("preserveAspectRatio")
+        "primitiveunits" => .Some("primitiveUnits")
+        "refx" => .Some("refX")
+        "refy" => .Some("refY")
+        "repeatcount" => .Some("repeatCount")
+        "repeatdur" => .Some("repeatDur")
+        "requiredextensions" => .Some("requiredExtensions")
+        "requiredfeatures" => .Some("requiredFeatures")
+        "specularconstant" => .Some("specularConstant")
+        "specularexponent" => .Some("specularExponent")
+        "spreadmethod" => .Some("spreadMethod")
+        "startoffset" => .Some("startOffset")
+        "stddeviation" => .Some("stdDeviation")
+        "stitchtiles" => .Some("stitchTiles")
+        "surfacescale" => .Some("surfaceScale")
+        "systemlanguage" => .Some("systemLanguage")
+        "tablevalues" => .Some("tableValues")
+        "targetx" => .Some("targetX")
+        "targety" => .Some("targetY")
+        "textlength" => .Some("textLength")
+        "viewbox" => .Some("viewBox")
+        "viewtarget" => .Some("viewTarget")
+        "xchannelselector" => .Some("xChannelSelector")
+        "ychannelselector" => .Some("yChannelSelector")
+        "zoomandpan" => .Some("zoomAndPan")
+        _ => .None
+    }
+}
+
+/// Applies SVG attribute case adjustments in-place.
+priv fn adjust_svg_attrs(mut attrs: Vec<Attr>) {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if adjust_svg_attr_name(attrs[i].name) is .Some(adj) {
+            attrs[i].name = move adj
+        }
+        i += 1u64
+    }
+}
+
+/// Applies MathML attribute case adjustments in-place (`definitionurl` -> `definitionURL`).
+priv fn adjust_mathml_attrs(mut attrs: Vec<Attr>) {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == "definitionurl" {
+            attrs[i].name = "definitionURL"
+        }
+        i += 1u64
+    }
+}

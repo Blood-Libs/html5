@@ -1,0 +1,203 @@
+/// Property-based & fuzz tests using `std.Tape`:
+/// guarantees 0 traps on arbitrary raw byte sequences, grammar-fuzzed HTML5 documents,
+/// DOM structural invariants (parent/child/sibling symmetry, no cycles), entity decoding,
+/// and arbitrary CSS selector parsing.
+namespace html5
+
+/// Verifies flat-arena DOM structural invariants on every node of `doc`:
+/// parent/child/sibling link symmetry, valid `NodeId` bounds, and finite traversal.
+priv fn assert_dom_invariants(doc: Document) {
+    let n = doc.nodes.len()
+    assert n >= 1u64
+    assert doc.nodes[0u64].parent.is_none()
+
+    let i: u64 = 0u64
+    while i < n {
+        let node = doc.nodes[i]
+        let cur_id = NodeId.new(i.to_u32())
+
+        // Verify first_child / last_child symmetry
+        if node.first_child is .Some(fc) {
+            assert fc.index() < n
+            assert doc.nodes[fc.index()].prev_sibling.is_none()
+            assert node.last_child.is_some()
+        } else {
+            assert node.last_child.is_none()
+        }
+        if node.last_child is .Some(lc) {
+            assert lc.index() < n
+            assert doc.nodes[lc.index()].next_sibling.is_none()
+        }
+
+        // Walk child chain and confirm every child points back to cur_id and siblings agree
+        let steps: u64 = 0u64
+        let c = node.first_child
+        let prev: Option<NodeId> = .None
+        while c is .Some(cid) {
+            assert cid.index() < n
+            assert doc.nodes[cid.index()].parent == .Some(cur_id)
+            assert doc.nodes[cid.index()].prev_sibling == prev
+            prev = .Some(cid)
+            c = doc.nodes[cid.index()].next_sibling
+            steps += 1u64
+            assert steps <= n
+        }
+        assert prev == node.last_child
+        i += 1u64
+    }
+}
+
+test "property: arbitrary raw bytes never trap in parse_bytes, serialize, and DOM traversal" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.uint_span(0u64, 160u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let doc = parse_bytes(buf.view_of())
+    assert_dom_invariants(doc)
+    let html = doc.to_html()
+    let _ = doc.text_content(doc.root())
+    let _ = doc.descendants(doc.root())
+    // Re-parsing serialized output must also never trap and keep invariants
+    let doc2 = parse(html)
+    assert_dom_invariants(doc2)
+}
+
+test "property: structured HTML token soup never traps and preserves DOM invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let pieces: [str; 32] = [
+        "<!DOCTYPE html>"
+        "<html>"
+        "<head>"
+        "<body>"
+        "<div>"
+        "</div>"
+        "<p>"
+        "</p>"
+        "<b>"
+        "</b>"
+        "<i>"
+        "</i>"
+        "<a>"
+        "</a>"
+        "<table>"
+        "</table>"
+        "<tr>"
+        "<td>"
+        "</td>"
+        "<ul>"
+        "<li>"
+        "<select>"
+        "<option>"
+        "</select>"
+        "<svg>"
+        "</svg>"
+        "<script><!--"
+        "--></script>"
+        "<style>"
+        "</style>"
+        "<!--c-->"
+        "&amp;&copy;&notit;&#128;&#x1F600;hello"
+    ]
+    let count = t.uint_span(1u64, 48u64)
+    let b = std.text.Builder.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < count {
+        let idx = t.pick(32u64)
+        b.push_str(pieces[idx])
+        i += 1u64
+    }
+    let input = b.finish()
+    let doc = parse(input)
+    assert_dom_invariants(doc)
+    let out = doc.to_html()
+    let doc2 = parse(out)
+    assert_dom_invariants(doc2)
+    let hits = doc.select("div, p, td, li, a, svg")?
+    assert hits.len() <= doc.node_count()
+}
+
+test "property: entity decoder never traps or over-consumes on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.uint_span(1u64, 48u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len + 1u64)
+    buf.push(38u8) // '&'
+    let i: u64 = 0u64
+    while i < len {
+        let pick_kind = t.pick(4u64)
+        if pick_kind == 0u64 {
+            buf.push(t.pick(256u64).to_u8())
+        } else if pick_kind == 1u64 {
+            buf.push((65u64 + t.pick(26u64)).to_u8())
+        } else if pick_kind == 2u64 {
+            buf.push((97u64 + t.pick(26u64)).to_u8())
+        } else {
+            let specials: [u8; 8] = [35u8, 59u8, 61u8, 120u8, 88u8, 48u8, 57u8, 38u8]
+            buf.push(specials[t.pick(8u64)])
+        }
+        i += 1u64
+    }
+    let in_attr = t.bool()
+    let slice = buf.view_of()
+    let checked = match decode_char_ref(slice, 0u64, in_attr) {
+        .Some(m) => {
+            m.consumed > 0u64
+                && m.consumed <= len
+                && m.cp1 <= 0x10FFFFu32
+                && !(m.cp1 >= 0xD800u32 && m.cp1 <= 0xDFFFu32)
+        }
+        .None => slice.len == len + 1u64
+    }
+    assert checked
+}
+
+test "property: arbitrary CSS selector strings never trap in SelectorList.parse or select" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tokens: [str; 24] = [
+        "div"
+        "p"
+        "a"
+        "*"
+        "#id"
+        ".cls"
+        " > "
+        " + "
+        " ~ "
+        " "
+        ", "
+        "[href]"
+        "[a=\"b\"]"
+        "[a^='x' i]"
+        ":first-child"
+        ":last-child"
+        ":empty"
+        ":root"
+        ":nth-child(2n+1)"
+        ":nth-child(-n+2)"
+        ":not("
+        ")"
+        "["
+        "]"
+    ]
+    let count = t.uint_span(0u64, 16u64)
+    let b = std.text.Builder.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_str(tokens[t.pick(24u64)])
+        i += 1u64
+    }
+    let sel_str = b.finish()
+    let doc = parse("<!DOCTYPE html><div id=\"id\" class=\"cls\"><p><a href=\"x\">hi</a></p></div>")
+    let ok = match try SelectorList.parse(sel_str) {
+        .Ok(sels) => {
+            let _ = sels.matches(doc, doc.root())
+            let hits = doc.select(sel_str)?
+            !sels.selectors.is_empty() && hits.len() <= doc.node_count()
+        }
+        .Err(_) => true
+    }
+    assert ok
+}

@@ -1,0 +1,3027 @@
+/// WHATWG HTML5 §13.2.6 Tree Builder with complete insertion modes, active formatting elements
+/// and Adoption Agency Algorithm, table foster parenting, foreign content (SVG & MathML),
+/// HTML fragment parsing (§13.4), and anti-DoS depth & node limits.
+namespace html5
+
+/// WHATWG HTML5 tree construction insertion modes.
+@derive(Copy, Eq, Show)
+priv enum InsertionMode {
+    Initial
+    BeforeHtml
+    BeforeHead
+    InHead
+    InHeadNoscript
+    AfterHead
+    InBody
+    Text
+    InTable
+    InTableText
+    InCaption
+    InColumnGroup
+    InTableBody
+    InRow
+    InCell
+    InSelect
+    InSelectInTable
+    InTemplate
+    AfterBody
+    InFrameset
+    AfterFrameset
+    AfterAfterBody
+    AfterAfterFrameset
+}
+
+/// Entry in the list of active formatting elements (WHATWG §13.2.4.3).
+priv enum FormatEntry {
+    Marker
+    Element { node: NodeId, tag: str, attrs: Vec<Attr> }
+}
+
+/// Outcome of one tree-builder step.
+priv enum StepOutcome {
+    Done
+    Reprocess { mode: InsertionMode, token: Token }
+    SwitchTok(TokenizerState)
+}
+
+/// Internal tree builder state owning the flat-arena `Document`.
+priv struct TreeBuilder {
+    priv doc: Document
+    priv opts: ParseOptions
+    priv mode: InsertionMode
+    priv orig_mode: InsertionMode
+    priv template_modes: Vec<InsertionMode>
+    priv open_elements: Vec<NodeId>
+    priv active_formatting: Vec<FormatEntry>
+    priv head_element: Option<NodeId>
+    priv form_element: Option<NodeId>
+    priv frameset_ok: bool
+    priv ignore_lf: bool
+    priv foster_parenting: bool
+    priv pending_table_text: Vec<str>
+    priv is_fragment: bool
+    priv context_ns: Namespace
+    priv context_tag: str
+    priv stop: bool
+}
+
+/// Splits `s` into `(leading_html_whitespace, remainder)`.
+priv fn split_leading_ws(s: str) -> (str, str) {
+    let bytes: [u8] = s
+    let n = bytes.len
+    let i: u64 = 0u64
+    while i < n && is_html_ws(bytes[i]) {
+        i += 1u64
+    }
+    if i == 0u64 {
+        ("", s.clone())
+    } else if i == n {
+        (s.clone(), "")
+    } else {
+        (s[0u64..i].clone(), s[i..n].clone())
+    }
+}
+
+priv fn tb_error(mut tb: TreeBuilder, msg: str) {
+    if tb.opts.collect_errors {
+        tb.doc.errors.push(msg.clone())
+    }
+}
+
+priv fn tb_elem_ns_tag(tb: TreeBuilder, id: NodeId) -> (Namespace, str) {
+    let idx = id.id.to_u64()
+    if idx < tb.doc.nodes.len() {
+        match tb.doc.nodes[idx].data {
+            .Element { ns, tag, .. } => return (ns, tag.clone())
+            _ => ()
+        }
+    }
+    (.Html, "")
+}
+
+priv fn tb_is_html_named(tb: TreeBuilder, id: NodeId, name: str) -> bool {
+    let idx = id.id.to_u64()
+    if idx >= tb.doc.nodes.len() {
+        return false
+    }
+    match tb.doc.nodes[idx].data {
+        .Element { ns: .Html, tag, .. } => tag == name
+        _ => false
+    }
+}
+
+priv fn tb_current_node(tb: TreeBuilder) -> NodeId {
+    if tb.open_elements.is_empty() {
+        tb.doc.root()
+    } else {
+        tb.open_elements[tb.open_elements.len() - 1u64]
+    }
+}
+
+priv fn tb_current_is_html(tb: TreeBuilder, name: str) -> bool {
+    if tb.open_elements.is_empty() {
+        return false
+    }
+    tb_is_html_named(tb, tb_current_node(tb), name)
+}
+
+priv fn tb_adjusted_current_ns_tag(tb: TreeBuilder) -> (Namespace, str) {
+    if tb.is_fragment && tb.open_elements.len() == 1u64 {
+        return (tb.context_ns, tb.context_tag.clone())
+    }
+    if tb.open_elements.is_empty() {
+        return (.Html, "")
+    }
+    tb_elem_ns_tag(tb, tb_current_node(tb))
+}
+
+priv fn tb_adjusted_is_foreign(tb: TreeBuilder) -> bool {
+    if tb.open_elements.is_empty() {
+        return false
+    }
+    let (ns, _) = tb_adjusted_current_ns_tag(tb)
+    ns != .Html
+}
+
+priv fn tb_push_open(mut tb: TreeBuilder, node: NodeId) {
+    let limit = if tb.opts.max_depth < 16u64 { 16u64 } else { tb.opts.max_depth }
+    if tb.open_elements.len() >= limit {
+        // Anti-DoS nesting cap matching Gecko/Blink/html5ever: keep stack bounded at `max_depth`.
+        tb.open_elements.truncate(limit - 1u64)
+    }
+    tb.open_elements.push(node)
+}
+
+priv fn tb_pop_open(mut tb: TreeBuilder) -> Option<NodeId> {
+    tb.open_elements.try_pop()
+}
+
+priv fn tb_remove_from_stack(mut tb: TreeBuilder, target: NodeId) {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        if tb.open_elements[i] == target {
+            let _ = tb.open_elements.try_remove(i)
+            return
+        }
+    }
+}
+
+priv fn tb_stack_contains_html(tb: TreeBuilder, name: str) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        if tb_is_html_named(tb, tb.open_elements[i], name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tb_stack_contains_node(tb: TreeBuilder, node: NodeId) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        if tb.open_elements[i] == node {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tb_stack_pos(tb: TreeBuilder, node: NodeId) -> Option<u64> {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        if tb.open_elements[i] == node {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// --- Scope predicates (0=default, 1=list_item, 2=button, 3=table, 4=select) ---
+
+priv fn scope_is_barrier(kind: u8, ns: Namespace, tag: str) -> bool {
+    if kind == 0u8 {
+        is_default_scope_barrier(ns, tag)
+    } else if kind == 1u8 {
+        is_list_item_scope_barrier(ns, tag)
+    } else if kind == 2u8 {
+        is_button_scope_barrier(ns, tag)
+    } else if kind == 3u8 {
+        is_table_scope_barrier(ns, tag)
+    } else {
+        is_select_scope_barrier(ns, tag)
+    }
+}
+
+priv fn tb_in_scope_html(tb: TreeBuilder, kind: u8, target: str) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (ns, tag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+        if ns == .Html && tag == target {
+            return true
+        }
+        if scope_is_barrier(kind, ns, tag) {
+            return false
+        }
+    }
+    false
+}
+
+priv fn tb_in_scope_node(tb: TreeBuilder, kind: u8, target: NodeId) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cur = tb.open_elements[i]
+        if cur == target {
+            return true
+        }
+        let (ns, tag) = tb_elem_ns_tag(tb, cur)
+        if scope_is_barrier(kind, ns, tag) {
+            return false
+        }
+    }
+    false
+}
+
+priv fn tb_in_scope_heading(tb: TreeBuilder) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (ns, tag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+        if ns == .Html && is_heading_tag(tag) {
+            return true
+        }
+        if is_default_scope_barrier(ns, tag) {
+            return false
+        }
+    }
+    false
+}
+
+priv fn tb_in_table_scope_cell(tb: TreeBuilder) -> bool {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (ns, tag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+        if ns == .Html && (tag == "td" || tag == "th") {
+            return true
+        }
+        if is_table_scope_barrier(ns, tag) {
+            return false
+        }
+    }
+    false
+}
+
+// --- Insertion locations & foster parenting ---
+
+priv fn is_table_foster_host(ns: Namespace, tag: str) -> bool {
+    ns == .Html && (tag == "table" || tag == "tbody" || tag == "tfoot" || tag == "thead" || tag == "tr")
+}
+
+/// Inserts a node at the WHATWG appropriate place for inserting a node (including foster parenting).
+priv fn tb_insert_node_appropriately(mut tb: TreeBuilder, child: NodeId, override_target: Option<NodeId>) {
+    let target = if override_target is .Some(t) { t } else { tb_current_node(tb) }
+    let (tns, ttag) = tb_elem_ns_tag(tb, target)
+    if tb.foster_parenting && is_table_foster_host(tns, ttag) {
+        let last_tmpl: Option<u64> = .None
+        let last_tbl: Option<u64> = .None
+        let i = tb.open_elements.len()
+        while i > 0u64 {
+            i -= 1u64
+            let (ns, tag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+            if ns == .Html && tag == "template" && last_tmpl.is_none() {
+                last_tmpl = .Some(i)
+            }
+            if ns == .Html && tag == "table" && last_tbl.is_none() {
+                last_tbl = .Some(i)
+            }
+        }
+        if last_tmpl is .Some(ti) {
+            let tmpl_wins = if last_tbl is .Some(tbi) { ti > tbi } else { true }
+            if tmpl_wins {
+                dom_append_child(mut tb.doc, tb.open_elements[ti], child)
+                return
+            }
+        }
+        if last_tbl is .Some(tbi) {
+            let tbl_node = tb.open_elements[tbi]
+            if tb.doc.parent(tbl_node).is_some() {
+                dom_insert_before(mut tb.doc, tbl_node, child)
+                return
+            }
+            if tbi > 0u64 {
+                dom_append_child(mut tb.doc, tb.open_elements[tbi - 1u64], child)
+                return
+            }
+        }
+        if !tb.open_elements.is_empty() {
+            dom_append_child(mut tb.doc, tb.open_elements[0u64], child)
+            return
+        }
+    }
+    dom_append_child(mut tb.doc, target, child)
+}
+
+/// Inserts text at the WHATWG appropriate place (coalescing adjacent text nodes, with foster parenting).
+priv fn tb_insert_text_appropriately(mut tb: TreeBuilder, move text: str) {
+    if text.is_empty() {
+        return
+    }
+    let target = tb_current_node(tb)
+    let (tns, ttag) = tb_elem_ns_tag(tb, target)
+    if tb.foster_parenting && is_table_foster_host(tns, ttag) {
+        let last_tmpl: Option<u64> = .None
+        let last_tbl: Option<u64> = .None
+        let i = tb.open_elements.len()
+        while i > 0u64 {
+            i -= 1u64
+            let (ns, tag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+            if ns == .Html && tag == "template" && last_tmpl.is_none() {
+                last_tmpl = .Some(i)
+            }
+            if ns == .Html && tag == "table" && last_tbl.is_none() {
+                last_tbl = .Some(i)
+            }
+        }
+        if last_tmpl is .Some(ti) {
+            let tmpl_wins = if last_tbl is .Some(tbi) { ti > tbi } else { true }
+            if tmpl_wins {
+                dom_append_text(mut tb.doc, tb.open_elements[ti], move text)
+                return
+            }
+        }
+        if last_tbl is .Some(tbi) {
+            let tbl_node = tb.open_elements[tbi]
+            if tb.doc.parent(tbl_node).is_some() {
+                dom_insert_text_before(mut tb.doc, tbl_node, move text)
+                return
+            }
+            if tbi > 0u64 {
+                dom_append_text(mut tb.doc, tb.open_elements[tbi - 1u64], move text)
+                return
+            }
+        }
+        if !tb.open_elements.is_empty() {
+            dom_append_text(mut tb.doc, tb.open_elements[0u64], move text)
+            return
+        }
+    }
+    dom_append_text(mut tb.doc, target, move text)
+}
+
+priv fn tb_insert_element(
+    mut tb: TreeBuilder,
+    ns: Namespace,
+    move tag: str,
+    move attrs: Vec<Attr>,
+    push: bool
+) -> Option<NodeId> {
+    let .Some(id) = dom_alloc_element(mut tb.doc, ns, move tag, move attrs) else {
+        return .None
+    }
+    tb_insert_node_appropriately(mut tb, id, .None)
+    if push {
+        tb_push_open(mut tb, id)
+    }
+    .Some(id)
+}
+
+priv fn tb_insert_phantom(mut tb: TreeBuilder, name: str) -> Option<NodeId> {
+    tb_insert_element(mut tb, .Html, name.clone(), [], true)
+}
+
+priv fn tb_create_root(mut tb: TreeBuilder, move attrs: Vec<Attr>) {
+    if dom_alloc_element(mut tb.doc, .Html, "html", move attrs) is .Some(html) {
+        dom_append_child(mut tb.doc, tb.doc.root(), html)
+        tb_push_open(mut tb, html)
+    }
+}
+
+priv fn tb_append_comment(mut tb: TreeBuilder, move text: str) {
+    if dom_alloc_comment(mut tb.doc, move text) is .Some(cid) {
+        tb_insert_node_appropriately(mut tb, cid, .None)
+    }
+}
+
+priv fn tb_append_comment_to_doc(mut tb: TreeBuilder, move text: str) {
+    if dom_alloc_comment(mut tb.doc, move text) is .Some(cid) {
+        dom_append_child(mut tb.doc, tb.doc.root(), cid)
+    }
+}
+
+priv fn tb_append_comment_to_html(mut tb: TreeBuilder, move text: str) {
+    if dom_alloc_comment(mut tb.doc, move text) is .Some(cid) {
+        let target = if tb.open_elements.is_empty() { tb.doc.root() } else { tb.open_elements[0u64] }
+        dom_append_child(mut tb.doc, target, cid)
+    }
+}
+
+// --- Implied end tags & popping helpers ---
+
+priv fn tb_generate_implied_end_tags(mut tb: TreeBuilder, except: str, thorough: bool) {
+    while !tb.open_elements.is_empty() {
+        let (ns, tag) = tb_elem_ns_tag(tb, tb_current_node(tb))
+        if ns == .Html && !except.is_empty() && tag == except {
+            break
+        }
+        let ok = if thorough { is_thorough_implied_end(ns, tag) } else { is_cursory_implied_end(ns, tag) }
+        if !ok {
+            break
+        }
+        let _ = tb_pop_open(mut tb)
+    }
+}
+
+priv fn tb_pop_until_html(mut tb: TreeBuilder, name: str) {
+    while tb_pop_open(mut tb) is .Some(id) {
+        if tb_is_html_named(tb, id, name) {
+            break
+        }
+    }
+}
+
+priv fn tb_pop_until_heading(mut tb: TreeBuilder) {
+    while tb_pop_open(mut tb) is .Some(id) {
+        let (ns, tag) = tb_elem_ns_tag(tb, id)
+        if ns == .Html && is_heading_tag(tag) {
+            break
+        }
+    }
+}
+
+priv fn tb_pop_until_cell(mut tb: TreeBuilder) {
+    while tb_pop_open(mut tb) is .Some(id) {
+        let (ns, tag) = tb_elem_ns_tag(tb, id)
+        if ns == .Html && (tag == "td" || tag == "th") {
+            break
+        }
+    }
+}
+
+priv fn tb_close_p_element(mut tb: TreeBuilder) {
+    tb_generate_implied_end_tags(mut tb, "p", false)
+    tb_pop_until_html(mut tb, "p")
+}
+
+priv fn tb_close_p_in_button_scope(mut tb: TreeBuilder) {
+    if tb_in_scope_html(tb, 2u8, "p") {
+        tb_close_p_element(mut tb)
+    }
+}
+
+// --- Active Formatting Elements & Adoption Agency Algorithm (WHATWG §13.2.6.4.7) ---
+
+priv fn attrs_equiv(a: Vec<Attr>, b: Vec<Attr>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let found = false
+        let j: u64 = 0u64
+        while j < b.len() {
+            if a[i].name == b[j].name && a[i].value == b[j].value {
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if !found {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tb_push_formatting_element(mut tb: TreeBuilder, node: NodeId, tag: str, attrs: Vec<Attr>) {
+    // Noah's Ark clause: at most 3 identical formatting elements since last marker.
+    let matches: u64 = 0u64
+    let earliest: Option<u64> = .None
+    let i = tb.active_formatting.len()
+    while i > 0u64 {
+        i -= 1u64
+        match tb.active_formatting[i] {
+            .Marker => break
+            .Element { tag: etag, attrs: eattrs, .. } => {
+                if etag == tag && attrs_equiv(eattrs, attrs) {
+                    matches += 1u64
+                    earliest = .Some(i)
+                }
+            }
+        }
+    }
+    if matches >= 3u64 {
+        if earliest is .Some(ei) {
+            let _ = tb.active_formatting.try_remove(ei)
+        }
+    }
+    tb.active_formatting.push(.Element { node, tag: tag.clone(), attrs: attrs.clone() })
+}
+
+priv fn tb_clear_active_formatting_to_marker(mut tb: TreeBuilder) {
+    while tb.active_formatting.try_pop() is .Some(entry) {
+        if entry is .Marker {
+            break
+        }
+    }
+}
+
+priv fn tb_pos_in_active_formatting(tb: TreeBuilder, target: NodeId) -> Option<u64> {
+    let i = tb.active_formatting.len()
+    while i > 0u64 {
+        i -= 1u64
+        match tb.active_formatting[i] {
+            .Element { node, .. } if node == target => return .Some(i)
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn tb_find_active_formatting_by_tag(tb: TreeBuilder, target_tag: str) -> Option<u64> {
+    let i = tb.active_formatting.len()
+    while i > 0u64 {
+        i -= 1u64
+        match tb.active_formatting[i] {
+            .Marker => return .None
+            .Element { tag, .. } if tag == target_tag => return .Some(i)
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn tb_af_entry_is_marker_or_open(tb: TreeBuilder, idx: u64) -> bool {
+    match tb.active_formatting[idx] {
+        .Marker => true
+        .Element { node, .. } => tb_stack_contains_node(tb, node)
+    }
+}
+
+/// WHATWG §13.2.4.3 Reconstruct the active formatting elements.
+priv fn tb_reconstruct_active_formatting(mut tb: TreeBuilder) {
+    if tb.active_formatting.is_empty() {
+        return
+    }
+    let last_idx = tb.active_formatting.len() - 1u64
+    if tb_af_entry_is_marker_or_open(tb, last_idx) {
+        return
+    }
+    let entry_idx = last_idx
+    while entry_idx > 0u64 {
+        entry_idx -= 1u64
+        if tb_af_entry_is_marker_or_open(tb, entry_idx) {
+            entry_idx += 1u64
+            break
+        }
+    }
+    while entry_idx < tb.active_formatting.len() {
+        let tag_clone = ""
+        let attrs_clone: Vec<Attr> = []
+        let is_elem = false
+        match tb.active_formatting[entry_idx] {
+            .Element { tag, attrs, .. } => {
+                tag_clone = tag.clone()
+                attrs_clone = attrs.clone()
+                is_elem = true
+            }
+            .Marker => ()
+        }
+        if !is_elem {
+            break
+        }
+        let .Some(new_node) = tb_insert_element(
+            mut tb,
+            .Html,
+            tag_clone.clone(),
+            attrs_clone.clone(),
+            true
+        ) else {
+            break
+        }
+        tb.active_formatting[entry_idx] = .Element {
+            node: new_node
+            tag: move tag_clone
+            attrs: move attrs_clone
+        }
+        entry_idx += 1u64
+    }
+}
+
+/// Generic end tag processing in `InBody` (also used as fallback by the adoption agency).
+priv fn tb_any_other_end_tag_in_body(mut tb: TreeBuilder, name: str) {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (ns, tag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+        if ns == .Html && tag == name {
+            tb_generate_implied_end_tags(mut tb, name, false)
+            if i + 1u64 != tb.open_elements.len() {
+                tb_error(mut tb, "misnested end tag")
+            }
+            tb.open_elements.truncate(i)
+            return
+        }
+        if is_special_elem(ns, tag) {
+            tb_error(mut tb, "special element prevents closing generic end tag")
+            return
+        }
+    }
+}
+
+/// Total, non-failing Vec insertion at index `at` (clamped to `v.len()`).
+priv fn vec_insert_at<T>(mut v: Vec<T>, at: u64, move x: T) {
+    v.push(move x)
+    let pos = v.len() - 1u64
+    let target = if at > pos { pos } else { at }
+    while pos > target {
+        v.swap(pos - 1u64, pos)
+        pos -= 1u64
+    }
+}
+
+/// Complete WHATWG §13.2.6.4.7 Adoption Agency Algorithm (handles `<b>1<i>2</b>3</i>`,
+/// `<b>1<p>2</b>3</p>`, misnested `<a>`, etc., with spec-mandated outer=8 / inner=3 bounds).
+priv fn tb_adoption_agency(mut tb: TreeBuilder, subject: str) {
+    if tb_current_is_html(tb, subject) && tb_pos_in_active_formatting(tb, tb_current_node(tb)).is_none() {
+        let _ = tb_pop_open(mut tb)
+        return
+    }
+
+    let outer: u64 = 0u64
+    while outer < 8u64 {
+        outer += 1u64
+        let .Some(fmt_af_idx) = tb_find_active_formatting_by_tag(tb, subject) else {
+            tb_any_other_end_tag_in_body(mut tb, subject)
+            return
+        }
+        let fmt_node = NodeId.root()
+        let fmt_tag = ""
+        let fmt_attrs: Vec<Attr> = []
+        match tb.active_formatting[fmt_af_idx] {
+            .Element { node, tag, attrs } => {
+                fmt_node = node
+                fmt_tag = tag.clone()
+                fmt_attrs = attrs.clone()
+            }
+            .Marker => return
+        }
+
+        let .Some(fmt_stack_idx) = tb_stack_pos(tb, fmt_node) else {
+            tb_error(mut tb, "formatting element not in open elements")
+            let _ = tb.active_formatting.try_remove(fmt_af_idx)
+            return
+        }
+        if !tb_in_scope_node(tb, 0u8, fmt_node) {
+            tb_error(mut tb, "formatting element not in scope")
+            return
+        }
+        if fmt_node != tb_current_node(tb) {
+            tb_error(mut tb, "formatting element is not current node")
+        }
+
+        // Step 9: Find furthest block (first special element after fmt_stack_idx)
+        let fb_opt: Option<(u64, NodeId)> = .None
+        let si = fmt_stack_idx + 1u64
+        while si < tb.open_elements.len() {
+            let cand = tb.open_elements[si]
+            let (cns, ctag) = tb_elem_ns_tag(tb, cand)
+            if is_special_elem(cns, ctag) {
+                fb_opt = .Some((si, cand))
+                break
+            }
+            si += 1u64
+        }
+
+        let .Some((fb_stack_idx, fb_node)) = fb_opt else {
+            // Step 10: No furthest block -> pop down to & including fmt_node, remove from AF
+            tb.open_elements.truncate(fmt_stack_idx)
+            let _ = tb.active_formatting.try_remove(fmt_af_idx)
+            return
+        }
+
+        if fmt_stack_idx == 0u64 {
+            return
+        }
+        let common_ancestor = tb.open_elements[fmt_stack_idx - 1u64]
+        let bookmark_replace = true
+        let bookmark_node = fmt_node
+
+        let node_idx = fb_stack_idx
+        let last_node = fb_node
+        let inner: u64 = 0u64
+
+        while true {
+            inner += 1u64
+            if node_idx == 0u64 {
+                break
+            }
+            node_idx -= 1u64
+            let node = tb.open_elements[node_idx]
+            if node == fmt_node {
+                break
+            }
+            if inner > 3u64 {
+                if tb_pos_in_active_formatting(tb, node) is .Some(pos) {
+                    let _ = tb.active_formatting.try_remove(pos)
+                }
+                let _ = tb.open_elements.try_remove(node_idx)
+                continue
+            }
+            let .Some(node_af_idx) = tb_pos_in_active_formatting(tb, node) else {
+                let _ = tb.open_elements.try_remove(node_idx)
+                continue
+            }
+            let n_tag = ""
+            let n_attrs: Vec<Attr> = []
+            match tb.active_formatting[node_af_idx] {
+                .Element { tag, attrs, .. } => {
+                    n_tag = tag.clone()
+                    n_attrs = attrs.clone()
+                }
+                .Marker => break
+            }
+            let .Some(new_elem) = dom_alloc_element(mut tb.doc, .Html, n_tag.clone(), n_attrs.clone()) else {
+                return
+            }
+            tb.open_elements[node_idx] = new_elem
+            tb.active_formatting[node_af_idx] = .Element {
+                node: new_elem
+                tag: move n_tag
+                attrs: move n_attrs
+            }
+            if last_node == fb_node {
+                bookmark_replace = false
+                bookmark_node = new_elem
+            }
+            dom_detach(mut tb.doc, last_node)
+            dom_append_child(mut tb.doc, new_elem, last_node)
+            last_node = new_elem
+        }
+
+        // Step 14: Insert last_node at appropriate place with common_ancestor override
+        dom_detach(mut tb.doc, last_node)
+        tb_insert_node_appropriately(mut tb, last_node, .Some(common_ancestor))
+
+        // Step 15-17: Create new formatting element, reparent furthest block's children into it
+        let .Some(new_fmt) = dom_alloc_element(mut tb.doc, .Html, fmt_tag.clone(), fmt_attrs.clone()) else {
+            return
+        }
+        dom_reparent_children(mut tb.doc, fb_node, new_fmt)
+        dom_append_child(mut tb.doc, fb_node, new_fmt)
+
+        // Step 18: Update active formatting list
+        let new_entry = FormatEntry.Element {
+            node: new_fmt
+            tag: move fmt_tag
+            attrs: move fmt_attrs
+        }
+        if bookmark_replace {
+            if tb_pos_in_active_formatting(tb, bookmark_node) is .Some(bidx) {
+                tb.active_formatting[bidx] = move new_entry
+            }
+        } else {
+            if tb_pos_in_active_formatting(tb, bookmark_node) is .Some(bidx) {
+                vec_insert_at(mut tb.active_formatting, bidx + 1u64, move new_entry)
+            }
+            if tb_pos_in_active_formatting(tb, fmt_node) is .Some(old_idx) {
+                let _ = tb.active_formatting.try_remove(old_idx)
+            }
+        }
+
+        // Step 19: Remove old fmt_node from stack and insert new_fmt right after furthest block
+        tb_remove_from_stack(mut tb, fmt_node)
+        if tb_stack_pos(tb, fb_node) is .Some(new_fb_idx) {
+            let ins_at = new_fb_idx + 1u64
+            if ins_at >= tb.open_elements.len() {
+                tb_push_open(mut tb, new_fmt)
+            } else {
+                vec_insert_at(mut tb.open_elements, ins_at, new_fmt)
+            }
+        }
+    }
+}
+
+priv fn tb_handle_misnested_a(mut tb: TreeBuilder) {
+    if tb_find_active_formatting_by_tag(tb, "a") is .Some(idx) {
+        let old_a = match tb.active_formatting[idx] {
+            .Element { node, .. } => node
+            .Marker => return
+        }
+        tb_error(mut tb, "nested <a> element")
+        tb_adoption_agency(mut tb, "a")
+        if tb_pos_in_active_formatting(tb, old_a) is .Some(pos) {
+            let _ = tb.active_formatting.try_remove(pos)
+        }
+        tb_remove_from_stack(mut tb, old_a)
+    }
+}
+
+// --- Reset Insertion Mode Appropriately (WHATWG §13.2.4.1) ---
+
+priv fn tb_reset_insertion_mode(tb: TreeBuilder) -> InsertionMode {
+    let i = tb.open_elements.len()
+    while i > 0u64 {
+        i -= 1u64
+        let last = i == 0u64
+        let (ns, tag) = if last && tb.is_fragment {
+            (tb.context_ns, tb.context_tag.clone())
+        } else {
+            tb_elem_ns_tag(tb, tb.open_elements[i])
+        }
+        if ns != .Html {
+            continue
+        }
+        match tag {
+            "select" => {
+                if !last {
+                    let j = i
+                    while j > 0u64 {
+                        j -= 1u64
+                        let (ans, atag) = tb_elem_ns_tag(tb, tb.open_elements[j])
+                        if ans == .Html && atag == "template" {
+                            break
+                        }
+                        if ans == .Html && atag == "table" {
+                            return .InSelectInTable
+                        }
+                    }
+                }
+                return .InSelect
+            }
+            "td" | "th" => {
+                if !last {
+                    return .InCell
+                }
+            }
+            "tr" => return .InRow
+            "tbody" | "thead" | "tfoot" => return .InTableBody
+            "caption" => return .InCaption
+            "colgroup" => return .InColumnGroup
+            "table" => return .InTable
+            "template" => {
+                if !tb.template_modes.is_empty() {
+                    return tb.template_modes[tb.template_modes.len() - 1u64]
+                }
+                return .InTemplate
+            }
+            "head" => {
+                if !last {
+                    return .InHead
+                }
+            }
+            "body" => return .InBody
+            "frameset" => return .InFrameset
+            "html" => {
+                if tb.head_element.is_none() {
+                    return .BeforeHead
+                }
+                return .AfterHead
+            }
+            _ => ()
+        }
+    }
+    .InBody
+}
+
+// --- Foreign Content Routing & Processing (WHATWG §13.2.6.5) ---
+
+priv fn tb_is_mathml_annotation_xml_html_point(tb: TreeBuilder, id: NodeId) -> bool {
+    if tb.doc.get_attr(id, "encoding") is .Some(enc) {
+        ascii_eq_ci(enc, "text/html") || ascii_eq_ci(enc, "application/xhtml+xml")
+    } else {
+        false
+    }
+}
+
+priv fn tb_should_process_in_foreign(tb: TreeBuilder, token: Token) -> bool {
+    if token is .Eof || tb.open_elements.is_empty() {
+        return false
+    }
+    let (ns, tag) = tb_adjusted_current_ns_tag(tb)
+    if ns == .Html {
+        return false
+    }
+    if is_mathml_text_integration_point(ns, tag) {
+        match token {
+            .Characters(_) | .NullChar => return false
+            .StartTag(t) if t.name != "mglyph" && t.name != "malignmark" => return false
+            _ => ()
+        }
+    }
+    if is_svg_html_integration_point(ns, tag) {
+        match token {
+            .Characters(_) | .NullChar | .StartTag(_) => return false
+            _ => ()
+        }
+    }
+    if ns == .MathMl && tag == "annotation-xml" {
+        match token {
+            .StartTag(t) if t.name == "svg" => return false
+            .Characters(_) | .NullChar | .StartTag(_) => {
+                if !tb.is_fragment || tb.open_elements.len() > 1u64 {
+                    if tb_is_mathml_annotation_xml_html_point(tb, tb_current_node(tb)) {
+                        return false
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+priv fn tb_step_foreign(mut tb: TreeBuilder, move token: Token) -> StepOutcome {
+    match move token {
+        .NullChar => {
+            tb_error(mut tb, "unexpected null in foreign content")
+            tb_insert_text_appropriately(mut tb, "\u{FFFD}")
+            .Done
+        }
+        .Characters(text) => {
+            if !is_all_html_ws(text) {
+                tb.frameset_ok = false
+            }
+            tb_insert_text_appropriately(mut tb, move text)
+            .Done
+        }
+        .Comment(text) => {
+            tb_append_comment(mut tb, move text)
+            .Done
+        }
+        .StartTag(tag) => {
+            let breakout = is_foreign_breakout_start_tag(tag.name)
+            if !breakout && tag.name == "font" {
+                for a in tag.attrs {
+                    if a.name == "color" || a.name == "face" || a.name == "size" {
+                        breakout = true
+                        break
+                    }
+                }
+            }
+            if breakout {
+                tb_error(mut tb, "HTML breakout tag in foreign content")
+                while !tb.open_elements.is_empty() {
+                    let cur = tb_current_node(tb)
+                    let (cns, ctag) = tb_elem_ns_tag(tb, cur)
+                    if cns == .Html
+                        || is_mathml_text_integration_point(cns, ctag)
+                        || is_svg_html_integration_point(cns, ctag)
+                        || (cns == .MathMl && ctag == "annotation-xml" && tb_is_mathml_annotation_xml_html_point(tb, cur))
+                    {
+                        break
+                    }
+                    let _ = tb_pop_open(mut tb)
+                }
+                return .Reprocess { mode: tb.mode, token: .StartTag(move tag) }
+            }
+
+            let (cur_ns, _) = tb_adjusted_current_ns_tag(tb)
+            let final_name = if cur_ns == .Svg {
+                adjust_svg_tag_name(tag.name)
+            } else {
+                tag.name.clone()
+            }
+            let attrs = move tag.attrs
+            if cur_ns == .Svg {
+                adjust_svg_attrs(mut attrs)
+            } else if cur_ns == .MathMl {
+                adjust_mathml_attrs(mut attrs)
+            }
+            let _ = tb_insert_element(mut tb, cur_ns, move final_name, move attrs, !tag.self_closing)
+            .Done
+        }
+        .EndTag(tag) => {
+            if tag.name == "br" || tag.name == "p" {
+                tb_error(mut tb, "HTML end tag breakout in foreign content")
+                while !tb.open_elements.is_empty() {
+                    let cur = tb_current_node(tb)
+                    let (cns, ctag) = tb_elem_ns_tag(tb, cur)
+                    if cns == .Html
+                        || is_mathml_text_integration_point(cns, ctag)
+                        || is_svg_html_integration_point(cns, ctag)
+                    {
+                        break
+                    }
+                    let _ = tb_pop_open(mut tb)
+                }
+                return .Reprocess { mode: tb.mode, token: .EndTag(move tag) }
+            }
+            let first = true
+            let i = tb.open_elements.len()
+            while i > 0u64 {
+                i -= 1u64
+                if i == 0u64 {
+                    return .Done
+                }
+                let (ns, etag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+                if !first && ns == .Html {
+                    return .Reprocess { mode: tb.mode, token: .EndTag(move tag) }
+                }
+                if ascii_eq_ci(etag, tag.name) {
+                    tb.open_elements.truncate(i)
+                    return .Done
+                }
+                if first {
+                    tb_error(mut tb, "mismatched foreign end tag")
+                    first = false
+                }
+            }
+            .Done
+        }
+        .Doctype(_) => {
+            tb_error(mut tb, "unexpected doctype in foreign content")
+            .Done
+        }
+        .Eof => .Done
+    }
+}
+
+// --- Table helpers ---
+
+priv fn tb_clear_stack_back_to_table_context(mut tb: TreeBuilder) {
+    while !tb.open_elements.is_empty() {
+        let (ns, tag) = tb_elem_ns_tag(tb, tb_current_node(tb))
+        if ns == .Html && (tag == "table" || tag == "template" || tag == "html") {
+            break
+        }
+        let _ = tb_pop_open(mut tb)
+    }
+}
+
+priv fn tb_clear_stack_back_to_table_body_context(mut tb: TreeBuilder) {
+    while !tb.open_elements.is_empty() {
+        let (ns, tag) = tb_elem_ns_tag(tb, tb_current_node(tb))
+        if ns == .Html && (tag == "tbody" || tag == "tfoot" || tag == "thead" || tag == "template" || tag == "html") {
+            break
+        }
+        let _ = tb_pop_open(mut tb)
+    }
+}
+
+priv fn tb_clear_stack_back_to_table_row_context(mut tb: TreeBuilder) {
+    while !tb.open_elements.is_empty() {
+        let (ns, tag) = tb_elem_ns_tag(tb, tb_current_node(tb))
+        if ns == .Html && (tag == "tr" || tag == "template" || tag == "html") {
+            break
+        }
+        let _ = tb_pop_open(mut tb)
+    }
+}
+
+priv fn tb_close_the_cell(mut tb: TreeBuilder) {
+    tb_generate_implied_end_tags(mut tb, "", false)
+    tb_pop_until_cell(mut tb)
+    tb_clear_active_formatting_to_marker(mut tb)
+    tb.mode = .InRow
+}
+
+priv fn tb_foster_in_body(mut tb: TreeBuilder, move token: Token) -> StepOutcome {
+    tb.foster_parenting = true
+    let out = tb_step_in_body(mut tb, move token)
+    tb.foster_parenting = false
+    move out
+}
+
+priv fn tb_tag_is_input_hidden(tag: TagToken) -> bool {
+    for a in tag.attrs {
+        if a.name == "type" {
+            return ascii_eq_ci(a.value, "hidden")
+        }
+    }
+    false
+}
+
+// --- Insertion Mode Handlers ---
+
+priv fn tb_step_in_head(mut tb: TreeBuilder, move token: Token) -> StepOutcome {
+    match move token {
+        .Characters(text) => {
+            let (ws, rest) = split_leading_ws(text)
+            if !ws.is_empty() {
+                tb_insert_text_appropriately(mut tb, move ws)
+            }
+            if !rest.is_empty() {
+                let _ = tb_pop_open(mut tb)
+                return .Reprocess { mode: .AfterHead, token: .Characters(move rest) }
+            }
+            .Done
+        }
+        .Comment(text) => {
+            tb_append_comment(mut tb, move text)
+            .Done
+        }
+        .Doctype(_) => {
+            tb_error(mut tb, "unexpected doctype in head")
+            .Done
+        }
+        .StartTag(tag) => match tag.name {
+            "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+            "base" | "basefont" | "bgsound" | "link" | "meta" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                .Done
+            }
+            "title" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.orig_mode = tb.mode
+                tb.mode = .Text
+                .SwitchTok(.Rcdata)
+            }
+            "noframes" | "style" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.orig_mode = tb.mode
+                tb.mode = .Text
+                .SwitchTok(.Rawtext)
+            }
+            "noscript" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                if tb.opts.scripting_enabled {
+                    tb.orig_mode = tb.mode
+                    tb.mode = .Text
+                    .SwitchTok(.Rawtext)
+                } else {
+                    tb.mode = .InHeadNoscript
+                    .Done
+                }
+            }
+            "script" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.orig_mode = tb.mode
+                tb.mode = .Text
+                .SwitchTok(.ScriptData)
+            }
+            "template" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.active_formatting.push(.Marker)
+                tb.frameset_ok = false
+                tb.mode = .InTemplate
+                tb.template_modes.push(.InTemplate)
+                .Done
+            }
+            "head" => {
+                tb_error(mut tb, "unexpected <head> in head")
+                .Done
+            }
+            _ => {
+                let _ = tb_pop_open(mut tb)
+                .Reprocess { mode: .AfterHead, token: .StartTag(move tag) }
+            }
+        }
+        .EndTag(tag) => match tag.name {
+            "head" => {
+                let _ = tb_pop_open(mut tb)
+                tb.mode = .AfterHead
+                .Done
+            }
+            "template" => {
+                if !tb_stack_contains_html(tb, "template") {
+                    tb_error(mut tb, "unexpected </template>")
+                    return .Done
+                }
+                tb_generate_implied_end_tags(mut tb, "", true)
+                tb_pop_until_html(mut tb, "template")
+                tb_clear_active_formatting_to_marker(mut tb)
+                let _ = tb.template_modes.try_pop()
+                tb.mode = tb_reset_insertion_mode(tb)
+                .Done
+            }
+            "body" | "html" | "br" => {
+                let _ = tb_pop_open(mut tb)
+                .Reprocess { mode: .AfterHead, token: .EndTag(move tag) }
+            }
+            _ => {
+                tb_error(mut tb, "unexpected end tag in head")
+                .Done
+            }
+        }
+        other => {
+            let _ = tb_pop_open(mut tb)
+            .Reprocess { mode: .AfterHead, token: move other }
+        }
+    }
+}
+
+priv fn tb_step_in_body(mut tb: TreeBuilder, move token: Token) -> StepOutcome {
+    match move token {
+        .NullChar => {
+            tb_error(mut tb, "unexpected null character in body")
+            .Done
+        }
+        .Characters(text) => {
+            tb_reconstruct_active_formatting(mut tb)
+            if !is_all_html_ws(text) {
+                tb.frameset_ok = false
+            }
+            tb_insert_text_appropriately(mut tb, move text)
+            .Done
+        }
+        .Comment(text) => {
+            tb_append_comment(mut tb, move text)
+            .Done
+        }
+        .Doctype(_) => {
+            tb_error(mut tb, "unexpected doctype in body")
+            .Done
+        }
+        .Eof => {
+            if !tb.template_modes.is_empty() {
+                return tb_step_in_template(mut tb, .Eof)
+            }
+            tb.stop = true
+            .Done
+        }
+        .StartTag(tag) => match tag.name {
+            "html" => {
+                tb_error(mut tb, "unexpected <html> in body")
+                if !tb_stack_contains_html(tb, "template") && !tb.open_elements.is_empty() {
+                    dom_add_attrs_if_missing(mut tb.doc, tb.open_elements[0u64], move tag.attrs)
+                }
+                .Done
+            }
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script"
+            | "style" | "template" | "title" => tb_step_in_head(mut tb, .StartTag(move tag))
+            "body" => {
+                tb_error(mut tb, "unexpected <body> in body")
+                if tb.open_elements.len() >= 2u64
+                    && tb_is_html_named(tb, tb.open_elements[1u64], "body")
+                    && !tb_stack_contains_html(tb, "template")
+                {
+                    tb.frameset_ok = false
+                    dom_add_attrs_if_missing(mut tb.doc, tb.open_elements[1u64], move tag.attrs)
+                }
+                .Done
+            }
+            "frameset" => {
+                tb_error(mut tb, "unexpected <frameset> in body")
+                if tb.open_elements.len() >= 2u64
+                    && tb_is_html_named(tb, tb.open_elements[1u64], "body")
+                    && tb.frameset_ok
+                {
+                    let body_id = tb.open_elements[1u64]
+                    dom_detach(mut tb.doc, body_id)
+                    tb.open_elements.truncate(1u64)
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    tb.mode = .InFrameset
+                }
+                .Done
+            }
+            "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog"
+            | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer"
+            | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "p" | "search"
+            | "section" | "summary" | "ul" => {
+                tb_close_p_in_button_scope(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                tb_close_p_in_button_scope(mut tb)
+                let (cns, ctag) = tb_elem_ns_tag(tb, tb_current_node(tb))
+                if cns == .Html && is_heading_tag(ctag) {
+                    tb_error(mut tb, "nested heading element")
+                    let _ = tb_pop_open(mut tb)
+                }
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "pre" | "listing" => {
+                tb_close_p_in_button_scope(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.ignore_lf = true
+                tb.frameset_ok = false
+                .Done
+            }
+            "form" => {
+                let in_tmpl = tb_stack_contains_html(tb, "template")
+                if tb.form_element.is_some() && !in_tmpl {
+                    tb_error(mut tb, "nested <form> element")
+                    return .Done
+                }
+                tb_close_p_in_button_scope(mut tb)
+                let elem = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                if !in_tmpl {
+                    tb.form_element = elem
+                }
+                .Done
+            }
+            "li" => {
+                tb.frameset_ok = false
+                let i = tb.open_elements.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    let (ns, etag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+                    if ns == .Html && etag == "li" {
+                        tb_generate_implied_end_tags(mut tb, "li", false)
+                        tb_pop_until_html(mut tb, "li")
+                        break
+                    }
+                    if is_special_elem(ns, etag)
+                        && !(ns == .Html && (etag == "address" || etag == "div" || etag == "p"))
+                    {
+                        break
+                    }
+                }
+                tb_close_p_in_button_scope(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "dd" | "dt" => {
+                tb.frameset_ok = false
+                let i = tb.open_elements.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    let (ns, etag) = tb_elem_ns_tag(tb, tb.open_elements[i])
+                    if ns == .Html && (etag == "dd" || etag == "dt") {
+                        tb_generate_implied_end_tags(mut tb, etag, false)
+                        tb_pop_until_html(mut tb, etag)
+                        break
+                    }
+                    if is_special_elem(ns, etag)
+                        && !(ns == .Html && (etag == "address" || etag == "div" || etag == "p"))
+                    {
+                        break
+                    }
+                }
+                tb_close_p_in_button_scope(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "plaintext" => {
+                tb_close_p_in_button_scope(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .SwitchTok(.Plaintext)
+            }
+            "button" => {
+                if tb_in_scope_html(tb, 0u8, "button") {
+                    tb_error(mut tb, "nested <button>")
+                    tb_generate_implied_end_tags(mut tb, "", false)
+                    tb_pop_until_html(mut tb, "button")
+                }
+                tb_reconstruct_active_formatting(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.frameset_ok = false
+                .Done
+            }
+            "a" => {
+                tb_handle_misnested_a(mut tb)
+                tb_reconstruct_active_formatting(mut tb)
+                let tname = tag.name.clone()
+                let tattrs = tag.attrs.clone()
+                if tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true) is .Some(id) {
+                    tb_push_formatting_element(mut tb, id, tname, tattrs)
+                }
+                .Done
+            }
+            "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike"
+            | "strong" | "tt" | "u" => {
+                tb_reconstruct_active_formatting(mut tb)
+                let tname = tag.name.clone()
+                let tattrs = tag.attrs.clone()
+                if tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true) is .Some(id) {
+                    tb_push_formatting_element(mut tb, id, tname, tattrs)
+                }
+                .Done
+            }
+            "nobr" => {
+                tb_reconstruct_active_formatting(mut tb)
+                if tb_in_scope_html(tb, 0u8, "nobr") {
+                    tb_error(mut tb, "nested <nobr>")
+                    tb_adoption_agency(mut tb, "nobr")
+                    tb_reconstruct_active_formatting(mut tb)
+                }
+                let tname = tag.name.clone()
+                let tattrs = tag.attrs.clone()
+                if tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true) is .Some(id) {
+                    tb_push_formatting_element(mut tb, id, tname, tattrs)
+                }
+                .Done
+            }
+            "applet" | "marquee" | "object" => {
+                tb_reconstruct_active_formatting(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.active_formatting.push(.Marker)
+                tb.frameset_ok = false
+                .Done
+            }
+            "table" => {
+                if tb.doc.quirks_mode != .Quirks {
+                    tb_close_p_in_button_scope(mut tb)
+                }
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.frameset_ok = false
+                tb.mode = .InTable
+                .Done
+            }
+            "area" | "br" | "embed" | "img" | "keygen" | "wbr" => {
+                tb_reconstruct_active_formatting(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                tb.frameset_ok = false
+                .Done
+            }
+            "input" => {
+                tb_reconstruct_active_formatting(mut tb)
+                let hidden = tb_tag_is_input_hidden(tag)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                if !hidden {
+                    tb.frameset_ok = false
+                }
+                .Done
+            }
+            "param" | "source" | "track" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                .Done
+            }
+            "hr" => {
+                tb_close_p_in_button_scope(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                tb.frameset_ok = false
+                .Done
+            }
+            "image" => {
+                tb_error(mut tb, "<image> treated as <img>")
+                tb_reconstruct_active_formatting(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, "img", move tag.attrs, false)
+                tb.frameset_ok = false
+                .Done
+            }
+            "textarea" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.ignore_lf = true
+                tb.frameset_ok = false
+                tb.orig_mode = tb.mode
+                tb.mode = .Text
+                .SwitchTok(.Rcdata)
+            }
+            "xmp" => {
+                tb_close_p_in_button_scope(mut tb)
+                tb_reconstruct_active_formatting(mut tb)
+                tb.frameset_ok = false
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.orig_mode = tb.mode
+                tb.mode = .Text
+                .SwitchTok(.Rawtext)
+            }
+            "iframe" => {
+                tb.frameset_ok = false
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.orig_mode = tb.mode
+                tb.mode = .Text
+                .SwitchTok(.Rawtext)
+            }
+            "noembed" => {
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.orig_mode = tb.mode
+                tb.mode = .Text
+                .SwitchTok(.Rawtext)
+            }
+            "noscript" => {
+                if tb.opts.scripting_enabled {
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    tb.orig_mode = tb.mode
+                    tb.mode = .Text
+                    .SwitchTok(.Rawtext)
+                } else {
+                    tb_reconstruct_active_formatting(mut tb)
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    .Done
+                }
+            }
+            "select" => {
+                tb_reconstruct_active_formatting(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.frameset_ok = false
+                match tb.mode {
+                    .InTable | .InCaption | .InTableBody | .InRow | .InCell => {
+                        tb.mode = .InSelectInTable
+                    }
+                    _ => {
+                        tb.mode = .InSelect
+                    }
+                }
+                .Done
+            }
+            "optgroup" | "option" => {
+                if tb_current_is_html(tb, "option") {
+                    let _ = tb_pop_open(mut tb)
+                }
+                tb_reconstruct_active_formatting(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "rb" | "rtc" => {
+                if tb_in_scope_html(tb, 0u8, "ruby") {
+                    tb_generate_implied_end_tags(mut tb, "", false)
+                }
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "rp" | "rt" => {
+                if tb_in_scope_html(tb, 0u8, "ruby") {
+                    tb_generate_implied_end_tags(mut tb, "rtc", false)
+                }
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "math" => {
+                tb_reconstruct_active_formatting(mut tb)
+                let attrs = move tag.attrs
+                adjust_mathml_attrs(mut attrs)
+                let _ = tb_insert_element(mut tb, .MathMl, "math", move attrs, !tag.self_closing)
+                .Done
+            }
+            "svg" => {
+                tb_reconstruct_active_formatting(mut tb)
+                let attrs = move tag.attrs
+                adjust_svg_attrs(mut attrs)
+                let _ = tb_insert_element(mut tb, .Svg, "svg", move attrs, !tag.self_closing)
+                .Done
+            }
+            "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td"
+            | "tfoot" | "th" | "thead" | "tr" => {
+                tb_error(mut tb, "unexpected table/frame tag in body")
+                .Done
+            }
+            _ => {
+                tb_reconstruct_active_formatting(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+        }
+        .EndTag(tag) => match tag.name {
+            "template" => tb_step_in_head(mut tb, .EndTag(move tag))
+            "body" => {
+                if !tb_in_scope_html(tb, 0u8, "body") {
+                    tb_error(mut tb, "</body> without body in scope")
+                    return .Done
+                }
+                tb.mode = .AfterBody
+                .Done
+            }
+            "html" => {
+                if !tb_in_scope_html(tb, 0u8, "body") {
+                    tb_error(mut tb, "</html> without body in scope")
+                    return .Done
+                }
+                tb.mode = .AfterBody
+                .Reprocess { mode: .AfterBody, token: .EndTag(move tag) }
+            }
+            "address" | "article" | "aside" | "blockquote" | "button" | "center" | "details"
+            | "dialog" | "dir" | "div" | "dl" | "fieldset" | "figcaption" | "figure"
+            | "footer" | "header" | "hgroup" | "listing" | "main" | "menu" | "nav" | "ol"
+            | "pre" | "search" | "section" | "summary" | "ul" => {
+                if !tb_in_scope_html(tb, 0u8, tag.name) {
+                    tb_error(mut tb, "unexpected block end tag")
+                    return .Done
+                }
+                tb_generate_implied_end_tags(mut tb, "", false)
+                tb_pop_until_html(mut tb, tag.name)
+                .Done
+            }
+            "form" => {
+                if !tb_stack_contains_html(tb, "template") {
+                    let form_opt = tb.form_element
+                    tb.form_element = .None
+                    if form_opt is .Some(fid) {
+                        if tb_in_scope_node(tb, 0u8, fid) {
+                            tb_generate_implied_end_tags(mut tb, "", false)
+                            tb_remove_from_stack(mut tb, fid)
+                        } else {
+                            tb_error(mut tb, "form not in scope")
+                        }
+                    } else {
+                        tb_error(mut tb, "unexpected </form>")
+                    }
+                } else if tb_in_scope_html(tb, 0u8, "form") {
+                    tb_generate_implied_end_tags(mut tb, "", false)
+                    tb_pop_until_html(mut tb, "form")
+                }
+                .Done
+            }
+            "p" => {
+                if !tb_in_scope_html(tb, 2u8, "p") {
+                    tb_error(mut tb, "unmatched </p>")
+                    let _ = tb_insert_element(mut tb, .Html, "p", [], false)
+                    return .Done
+                }
+                tb_close_p_element(mut tb)
+                .Done
+            }
+            "li" => {
+                if !tb_in_scope_html(tb, 1u8, "li") {
+                    tb_error(mut tb, "unmatched </li>")
+                    return .Done
+                }
+                tb_generate_implied_end_tags(mut tb, "li", false)
+                tb_pop_until_html(mut tb, "li")
+                .Done
+            }
+            "dd" | "dt" => {
+                if !tb_in_scope_html(tb, 0u8, tag.name) {
+                    tb_error(mut tb, "unmatched </dd> or </dt>")
+                    return .Done
+                }
+                tb_generate_implied_end_tags(mut tb, tag.name, false)
+                tb_pop_until_html(mut tb, tag.name)
+                .Done
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if !tb_in_scope_heading(tb) {
+                    tb_error(mut tb, "unmatched heading end tag")
+                    return .Done
+                }
+                tb_generate_implied_end_tags(mut tb, "", false)
+                tb_pop_until_heading(mut tb)
+                .Done
+            }
+            "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small"
+            | "strike" | "strong" | "tt" | "u" => {
+                tb_adoption_agency(mut tb, tag.name)
+                .Done
+            }
+            "applet" | "marquee" | "object" => {
+                if !tb_in_scope_html(tb, 0u8, tag.name) {
+                    tb_error(mut tb, "unmatched object/applet/marquee end tag")
+                    return .Done
+                }
+                tb_generate_implied_end_tags(mut tb, "", false)
+                tb_pop_until_html(mut tb, tag.name)
+                tb_clear_active_formatting_to_marker(mut tb)
+                .Done
+            }
+            "br" => {
+                tb_error(mut tb, "</br> treated as <br>")
+                tb_reconstruct_active_formatting(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, "br", [], false)
+                tb.frameset_ok = false
+                .Done
+            }
+            _ => {
+                tb_any_other_end_tag_in_body(mut tb, tag.name)
+                .Done
+            }
+        }
+    }
+}
+
+priv fn tb_step_in_table(mut tb: TreeBuilder, move token: Token) -> StepOutcome {
+    match move token {
+        .Characters(text) => {
+            let (ns, tag) = tb_elem_ns_tag(tb, tb_current_node(tb))
+            if is_table_foster_host(ns, tag) {
+                tb.pending_table_text.clear()
+                tb.orig_mode = tb.mode
+                tb.mode = .InTableText
+                return .Reprocess { mode: .InTableText, token: .Characters(move text) }
+            }
+            tb_foster_in_body(mut tb, .Characters(move text))
+        }
+        .Comment(text) => {
+            tb_append_comment(mut tb, move text)
+            .Done
+        }
+        .Doctype(_) => {
+            tb_error(mut tb, "unexpected doctype in table")
+            .Done
+        }
+        .Eof => tb_step_in_body(mut tb, .Eof)
+        .StartTag(tag) => match tag.name {
+            "caption" => {
+                tb_clear_stack_back_to_table_context(mut tb)
+                tb.active_formatting.push(.Marker)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.mode = .InCaption
+                .Done
+            }
+            "colgroup" => {
+                tb_clear_stack_back_to_table_context(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.mode = .InColumnGroup
+                .Done
+            }
+            "col" => {
+                tb_clear_stack_back_to_table_context(mut tb)
+                let _ = tb_insert_phantom(mut tb, "colgroup")
+                tb.mode = .InColumnGroup
+                .Reprocess { mode: .InColumnGroup, token: .StartTag(move tag) }
+            }
+            "tbody" | "tfoot" | "thead" => {
+                tb_clear_stack_back_to_table_context(mut tb)
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                tb.mode = .InTableBody
+                .Done
+            }
+            "td" | "th" | "tr" => {
+                tb_clear_stack_back_to_table_context(mut tb)
+                let _ = tb_insert_phantom(mut tb, "tbody")
+                tb.mode = .InTableBody
+                .Reprocess { mode: .InTableBody, token: .StartTag(move tag) }
+            }
+            "table" => {
+                tb_error(mut tb, "nested <table>")
+                if tb_in_scope_html(tb, 3u8, "table") {
+                    tb_pop_until_html(mut tb, "table")
+                    let next_mode = tb_reset_insertion_mode(tb)
+                    tb.mode = next_mode
+                    return .Reprocess { mode: next_mode, token: .StartTag(move tag) }
+                }
+                .Done
+            }
+            "style" | "script" | "template" => tb_step_in_head(mut tb, .StartTag(move tag))
+            "input" => {
+                if tb_tag_is_input_hidden(tag) {
+                    tb_error(mut tb, "hidden <input> in table")
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                    .Done
+                } else {
+                    tb_error(mut tb, "foster parenting <input> in table")
+                    tb_foster_in_body(mut tb, .StartTag(move tag))
+                }
+            }
+            "form" => {
+                tb_error(mut tb, "unexpected <form> in table")
+                if !tb_stack_contains_html(tb, "template") && tb.form_element.is_none() {
+                    tb.form_element = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                }
+                .Done
+            }
+            _ => {
+                tb_error(mut tb, "foster parenting start tag in table")
+                tb_foster_in_body(mut tb, .StartTag(move tag))
+            }
+        }
+        .EndTag(tag) => match tag.name {
+            "table" => {
+                if !tb_in_scope_html(tb, 3u8, "table") {
+                    tb_error(mut tb, "unmatched </table>")
+                    return .Done
+                }
+                tb_pop_until_html(mut tb, "table")
+                tb.mode = tb_reset_insertion_mode(tb)
+                .Done
+            }
+            "body" | "caption" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot"
+            | "th" | "thead" | "tr" => {
+                tb_error(mut tb, "ignored end tag in table")
+                .Done
+            }
+            "template" => tb_step_in_head(mut tb, .EndTag(move tag))
+            _ => {
+                tb_error(mut tb, "foster parenting end tag in table")
+                tb_foster_in_body(mut tb, .EndTag(move tag))
+            }
+        }
+        .NullChar => {
+            tb_error(mut tb, "null char in table")
+            .Done
+        }
+    }
+}
+
+priv fn tb_step_in_table_text(mut tb: TreeBuilder, move token: Token) -> StepOutcome {
+    match move token {
+        .NullChar => {
+            tb_error(mut tb, "null char in table text")
+            .Done
+        }
+        .Characters(text) => {
+            tb.pending_table_text.push(move text)
+            .Done
+        }
+        other => {
+            let has_non_ws = for s in tb.pending_table_text {
+                if !is_all_html_ws(s) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let pending = std.mem.replace(mut tb.pending_table_text, [])
+            if has_non_ws {
+                tb_error(mut tb, "foster parenting non-whitespace table text")
+                tb.foster_parenting = true
+                for s in move pending {
+                    let _ = tb_step_in_body(mut tb, .Characters(move s))
+                }
+                tb.foster_parenting = false
+            } else {
+                for s in move pending {
+                    tb_insert_text_appropriately(mut tb, move s)
+                }
+            }
+            let back = tb.orig_mode
+            tb.mode = back
+            .Reprocess { mode: back, token: move other }
+        }
+    }
+}
+
+priv fn tb_step_in_template(mut tb: TreeBuilder, move token: Token) -> StepOutcome {
+    match move token {
+        .Characters(s) => tb_step_in_body(mut tb, .Characters(move s))
+        .Comment(c) => tb_step_in_body(mut tb, .Comment(move c))
+        .NullChar => tb_step_in_body(mut tb, .NullChar)
+        .Doctype(_) => {
+            tb_error(mut tb, "unexpected doctype in template")
+            .Done
+        }
+        .StartTag(tag) => match tag.name {
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script"
+            | "style" | "template" | "title" => tb_step_in_head(mut tb, .StartTag(move tag))
+            "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => {
+                let _ = tb.template_modes.try_pop()
+                tb.template_modes.push(.InTable)
+                tb.mode = .InTable
+                .Reprocess { mode: .InTable, token: .StartTag(move tag) }
+            }
+            "col" => {
+                let _ = tb.template_modes.try_pop()
+                tb.template_modes.push(.InColumnGroup)
+                tb.mode = .InColumnGroup
+                .Reprocess { mode: .InColumnGroup, token: .StartTag(move tag) }
+            }
+            "tr" => {
+                let _ = tb.template_modes.try_pop()
+                tb.template_modes.push(.InTableBody)
+                tb.mode = .InTableBody
+                .Reprocess { mode: .InTableBody, token: .StartTag(move tag) }
+            }
+            "td" | "th" => {
+                let _ = tb.template_modes.try_pop()
+                tb.template_modes.push(.InRow)
+                tb.mode = .InRow
+                .Reprocess { mode: .InRow, token: .StartTag(move tag) }
+            }
+            _ => {
+                let _ = tb.template_modes.try_pop()
+                tb.template_modes.push(.InBody)
+                tb.mode = .InBody
+                .Reprocess { mode: .InBody, token: .StartTag(move tag) }
+            }
+        }
+        .EndTag(tag) => {
+            if tag.name == "template" {
+                tb_step_in_head(mut tb, .EndTag(move tag))
+            } else {
+                tb_error(mut tb, "unexpected end tag in template")
+                .Done
+            }
+        }
+        .Eof => {
+            if !tb_stack_contains_html(tb, "template") {
+                tb.stop = true
+                return .Done
+            }
+            tb_error(mut tb, "eof in template")
+            tb_pop_until_html(mut tb, "template")
+            tb_clear_active_formatting_to_marker(mut tb)
+            let _ = tb.template_modes.try_pop()
+            let next_mode = tb_reset_insertion_mode(tb)
+            tb.mode = next_mode
+            .Reprocess { mode: next_mode, token: .Eof }
+        }
+    }
+}
+
+priv fn tb_step_in_select(mut tb: TreeBuilder, move token: Token) -> StepOutcome {
+    match move token {
+        .NullChar => {
+            tb_error(mut tb, "null char in select")
+            .Done
+        }
+        .Characters(text) => {
+            tb_insert_text_appropriately(mut tb, move text)
+            .Done
+        }
+        .Comment(text) => {
+            tb_append_comment(mut tb, move text)
+            .Done
+        }
+        .Doctype(_) => {
+            tb_error(mut tb, "doctype in select")
+            .Done
+        }
+        .StartTag(tag) => match tag.name {
+            "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+            "option" => {
+                if tb_current_is_html(tb, "option") {
+                    let _ = tb_pop_open(mut tb)
+                }
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "optgroup" => {
+                if tb_current_is_html(tb, "option") {
+                    let _ = tb_pop_open(mut tb)
+                }
+                if tb_current_is_html(tb, "optgroup") {
+                    let _ = tb_pop_open(mut tb)
+                }
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                .Done
+            }
+            "hr" => {
+                if tb_current_is_html(tb, "option") {
+                    let _ = tb_pop_open(mut tb)
+                }
+                if tb_current_is_html(tb, "optgroup") {
+                    let _ = tb_pop_open(mut tb)
+                }
+                let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                .Done
+            }
+            "select" => {
+                tb_error(mut tb, "nested <select>")
+                if tb_in_scope_html(tb, 4u8, "select") {
+                    tb_pop_until_html(mut tb, "select")
+                    tb.mode = tb_reset_insertion_mode(tb)
+                }
+                .Done
+            }
+            "input" | "keygen" | "textarea" => {
+                tb_error(mut tb, "unexpected form control inside <select>")
+                if !tb_in_scope_html(tb, 4u8, "select") {
+                    return .Done
+                }
+                tb_pop_until_html(mut tb, "select")
+                let next_mode = tb_reset_insertion_mode(tb)
+                tb.mode = next_mode
+                .Reprocess { mode: next_mode, token: .StartTag(move tag) }
+            }
+            "script" | "template" => tb_step_in_head(mut tb, .StartTag(move tag))
+            _ => {
+                tb_error(mut tb, "ignored start tag in select")
+                .Done
+            }
+        }
+        .EndTag(tag) => match tag.name {
+            "optgroup" => {
+                if tb_current_is_html(tb, "option")
+                    && tb.open_elements.len() >= 2u64
+                    && tb_is_html_named(tb, tb.open_elements[tb.open_elements.len() - 2u64], "optgroup")
+                {
+                    let _ = tb_pop_open(mut tb)
+                }
+                if tb_current_is_html(tb, "optgroup") {
+                    let _ = tb_pop_open(mut tb)
+                } else {
+                    tb_error(mut tb, "unexpected </optgroup>")
+                }
+                .Done
+            }
+            "option" => {
+                if tb_current_is_html(tb, "option") {
+                    let _ = tb_pop_open(mut tb)
+                } else {
+                    tb_error(mut tb, "unexpected </option>")
+                }
+                .Done
+            }
+            "select" => {
+                if !tb_in_scope_html(tb, 4u8, "select") {
+                    tb_error(mut tb, "unmatched </select>")
+                    return .Done
+                }
+                tb_pop_until_html(mut tb, "select")
+                tb.mode = tb_reset_insertion_mode(tb)
+                .Done
+            }
+            "template" => tb_step_in_head(mut tb, .EndTag(move tag))
+            _ => {
+                tb_error(mut tb, "ignored end tag in select")
+                .Done
+            }
+        }
+        .Eof => tb_step_in_body(mut tb, .Eof)
+    }
+}
+
+/// Dispatches a single token in the current insertion mode.
+priv fn tb_step(mut tb: TreeBuilder, mode: InsertionMode, move token: Token) -> StepOutcome {
+    match mode {
+        .Initial => match move token {
+            .Characters(text) => {
+                let (_, rest) = split_leading_ws(text)
+                if !rest.is_empty() {
+                    if !tb.opts.iframe_srcdoc {
+                        tb_error(mut tb, "missing doctype")
+                        tb.doc.quirks_mode = .Quirks
+                    }
+                    tb.mode = .BeforeHtml
+                    return .Reprocess { mode: .BeforeHtml, token: .Characters(move rest) }
+                }
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment_to_doc(mut tb, move text)
+                .Done
+            }
+            .Doctype(dt) => {
+                let (err, quirk) = doctype_error_and_quirks(dt, tb.opts.iframe_srcdoc)
+                if err {
+                    tb_error(mut tb, "bad doctype")
+                }
+                tb.doc.quirks_mode = quirk
+                if !tb.opts.drop_doctype {
+                    let dname = if move dt.name is .Some(n) { move n } else { "" }
+                    let dpub = if move dt.public_id is .Some(p) { move p } else { "" }
+                    let dsys = if move dt.system_id is .Some(s) { move s } else { "" }
+                    if dom_alloc_doctype(mut tb.doc, move dname, move dpub, move dsys) is .Some(did) {
+                        dom_append_child(mut tb.doc, tb.doc.root(), did)
+                    }
+                }
+                tb.mode = .BeforeHtml
+                .Done
+            }
+            other => {
+                if !tb.opts.iframe_srcdoc {
+                    tb_error(mut tb, "missing doctype")
+                    tb.doc.quirks_mode = .Quirks
+                }
+                tb.mode = .BeforeHtml
+                .Reprocess { mode: .BeforeHtml, token: move other }
+            }
+        }
+
+        .BeforeHtml => match move token {
+            .Doctype(_) => {
+                tb_error(mut tb, "unexpected doctype before html")
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment_to_doc(mut tb, move text)
+                .Done
+            }
+            .Characters(text) => {
+                let (_, rest) = split_leading_ws(text)
+                if !rest.is_empty() {
+                    tb_create_root(mut tb, [])
+                    tb.mode = .BeforeHead
+                    return .Reprocess { mode: .BeforeHead, token: .Characters(move rest) }
+                }
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => {
+                    tb_create_root(mut tb, move tag.attrs)
+                    tb.mode = .BeforeHead
+                    .Done
+                }
+                _ => {
+                    tb_create_root(mut tb, [])
+                    tb.mode = .BeforeHead
+                    .Reprocess { mode: .BeforeHead, token: .StartTag(move tag) }
+                }
+            }
+            .EndTag(tag) => match tag.name {
+                "head" | "body" | "html" | "br" => {
+                    tb_create_root(mut tb, [])
+                    tb.mode = .BeforeHead
+                    .Reprocess { mode: .BeforeHead, token: .EndTag(move tag) }
+                }
+                _ => {
+                    tb_error(mut tb, "unexpected end tag before html")
+                    .Done
+                }
+            }
+            other => {
+                tb_create_root(mut tb, [])
+                tb.mode = .BeforeHead
+                .Reprocess { mode: .BeforeHead, token: move other }
+            }
+        }
+
+        .BeforeHead => match move token {
+            .Characters(text) => {
+                let (_, rest) = split_leading_ws(text)
+                if !rest.is_empty() {
+                    tb.head_element = tb_insert_phantom(mut tb, "head")
+                    tb.mode = .InHead
+                    return .Reprocess { mode: .InHead, token: .Characters(move rest) }
+                }
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment(mut tb, move text)
+                .Done
+            }
+            .Doctype(_) => {
+                tb_error(mut tb, "unexpected doctype before head")
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                "head" => {
+                    tb.head_element = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    tb.mode = .InHead
+                    .Done
+                }
+                _ => {
+                    tb.head_element = tb_insert_phantom(mut tb, "head")
+                    tb.mode = .InHead
+                    .Reprocess { mode: .InHead, token: .StartTag(move tag) }
+                }
+            }
+            .EndTag(tag) => match tag.name {
+                "head" | "body" | "html" | "br" => {
+                    tb.head_element = tb_insert_phantom(mut tb, "head")
+                    tb.mode = .InHead
+                    .Reprocess { mode: .InHead, token: .EndTag(move tag) }
+                }
+                _ => {
+                    tb_error(mut tb, "unexpected end tag before head")
+                    .Done
+                }
+            }
+            other => {
+                tb.head_element = tb_insert_phantom(mut tb, "head")
+                tb.mode = .InHead
+                .Reprocess { mode: .InHead, token: move other }
+            }
+        }
+
+        .InHead => tb_step_in_head(mut tb, move token)
+
+        .InHeadNoscript => match move token {
+            .Doctype(_) => {
+                tb_error(mut tb, "doctype in head noscript")
+                .Done
+            }
+            .Characters(text) => {
+                let (ws, rest) = split_leading_ws(text)
+                if !ws.is_empty() {
+                    tb_insert_text_appropriately(mut tb, move ws)
+                }
+                if !rest.is_empty() {
+                    tb_error(mut tb, "text in head noscript")
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InHead
+                    return .Reprocess { mode: .InHead, token: .Characters(move rest) }
+                }
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment(mut tb, move text)
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                "basefont" | "bgsound" | "link" | "meta" | "noframes" | "style" => {
+                    tb_step_in_head(mut tb, .StartTag(move tag))
+                }
+                "head" | "noscript" => {
+                    tb_error(mut tb, "unexpected tag in head noscript")
+                    .Done
+                }
+                _ => {
+                    tb_error(mut tb, "unexpected token in head noscript")
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InHead
+                    .Reprocess { mode: .InHead, token: .StartTag(move tag) }
+                }
+            }
+            .EndTag(tag) => match tag.name {
+                "noscript" => {
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InHead
+                    .Done
+                }
+                "br" => {
+                    tb_error(mut tb, "unexpected </br> in head noscript")
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InHead
+                    .Reprocess { mode: .InHead, token: .EndTag(move tag) }
+                }
+                _ => {
+                    tb_error(mut tb, "unexpected end tag in head noscript")
+                    .Done
+                }
+            }
+            other => {
+                tb_error(mut tb, "unexpected token in head noscript")
+                let _ = tb_pop_open(mut tb)
+                tb.mode = .InHead
+                .Reprocess { mode: .InHead, token: move other }
+            }
+        }
+
+        .AfterHead => match move token {
+            .Characters(text) => {
+                let (ws, rest) = split_leading_ws(text)
+                if !ws.is_empty() {
+                    tb_insert_text_appropriately(mut tb, move ws)
+                }
+                if !rest.is_empty() {
+                    let _ = tb_insert_phantom(mut tb, "body")
+                    tb.mode = .InBody
+                    return .Reprocess { mode: .InBody, token: .Characters(move rest) }
+                }
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment(mut tb, move text)
+                .Done
+            }
+            .Doctype(_) => {
+                tb_error(mut tb, "unexpected doctype after head")
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                "body" => {
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    tb.frameset_ok = false
+                    tb.mode = .InBody
+                    .Done
+                }
+                "frameset" => {
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    tb.mode = .InFrameset
+                    .Done
+                }
+                "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script"
+                | "style" | "template" | "title" => {
+                    tb_error(mut tb, "head element after head")
+                    if tb.head_element is .Some(head_id) {
+                        tb_push_open(mut tb, head_id)
+                        let res = tb_step_in_head(mut tb, .StartTag(move tag))
+                        tb_remove_from_stack(mut tb, head_id)
+                        move res
+                    } else {
+                        .Done
+                    }
+                }
+                "head" => {
+                    tb_error(mut tb, "unexpected <head> after head")
+                    .Done
+                }
+                _ => {
+                    let _ = tb_insert_phantom(mut tb, "body")
+                    tb.mode = .InBody
+                    .Reprocess { mode: .InBody, token: .StartTag(move tag) }
+                }
+            }
+            .EndTag(tag) => match tag.name {
+                "template" => tb_step_in_head(mut tb, .EndTag(move tag))
+                "body" | "html" | "br" => {
+                    let _ = tb_insert_phantom(mut tb, "body")
+                    tb.mode = .InBody
+                    .Reprocess { mode: .InBody, token: .EndTag(move tag) }
+                }
+                _ => {
+                    tb_error(mut tb, "unexpected end tag after head")
+                    .Done
+                }
+            }
+            other => {
+                let _ = tb_insert_phantom(mut tb, "body")
+                tb.mode = .InBody
+                .Reprocess { mode: .InBody, token: move other }
+            }
+        }
+
+        .InBody => tb_step_in_body(mut tb, move token)
+
+        .Text => match move token {
+            .Characters(text) => {
+                tb_insert_text_appropriately(mut tb, move text)
+                .Done
+            }
+            .EndTag(_) => {
+                let _ = tb_pop_open(mut tb)
+                tb.mode = tb.orig_mode
+                .Done
+            }
+            .Eof => {
+                tb_error(mut tb, "eof in text mode")
+                let _ = tb_pop_open(mut tb)
+                let back = tb.orig_mode
+                tb.mode = back
+                .Reprocess { mode: back, token: .Eof }
+            }
+            _ => .Done
+        }
+
+        .InTable => tb_step_in_table(mut tb, move token)
+        .InTableText => tb_step_in_table_text(mut tb, move token)
+
+        .InCaption => match move token {
+            .StartTag(tag) => match tag.name {
+                "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {
+                    if !tb_in_scope_html(tb, 3u8, "caption") {
+                        return .Done
+                    }
+                    tb_generate_implied_end_tags(mut tb, "", false)
+                    tb_pop_until_html(mut tb, "caption")
+                    tb_clear_active_formatting_to_marker(mut tb)
+                    tb.mode = .InTable
+                    .Reprocess { mode: .InTable, token: .StartTag(move tag) }
+                }
+                _ => tb_step_in_body(mut tb, .StartTag(move tag))
+            }
+            .EndTag(tag) => match tag.name {
+                "caption" => {
+                    if !tb_in_scope_html(tb, 3u8, "caption") {
+                        tb_error(mut tb, "unmatched </caption>")
+                        return .Done
+                    }
+                    tb_generate_implied_end_tags(mut tb, "", false)
+                    tb_pop_until_html(mut tb, "caption")
+                    tb_clear_active_formatting_to_marker(mut tb)
+                    tb.mode = .InTable
+                    .Done
+                }
+                "table" => {
+                    if !tb_in_scope_html(tb, 3u8, "caption") {
+                        return .Done
+                    }
+                    tb_generate_implied_end_tags(mut tb, "", false)
+                    tb_pop_until_html(mut tb, "caption")
+                    tb_clear_active_formatting_to_marker(mut tb)
+                    tb.mode = .InTable
+                    .Reprocess { mode: .InTable, token: .EndTag(move tag) }
+                }
+                "body" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {
+                    tb_error(mut tb, "ignored end tag in caption")
+                    .Done
+                }
+                _ => tb_step_in_body(mut tb, .EndTag(move tag))
+            }
+            other => tb_step_in_body(mut tb, move other)
+        }
+
+        .InColumnGroup => match move token {
+            .Characters(text) => {
+                let (ws, rest) = split_leading_ws(text)
+                if !ws.is_empty() {
+                    tb_insert_text_appropriately(mut tb, move ws)
+                }
+                if !rest.is_empty() {
+                    if !tb_current_is_html(tb, "colgroup") {
+                        tb_error(mut tb, "unexpected text in colgroup")
+                        return .Done
+                    }
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTable
+                    return .Reprocess { mode: .InTable, token: .Characters(move rest) }
+                }
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment(mut tb, move text)
+                .Done
+            }
+            .Doctype(_) => {
+                tb_error(mut tb, "doctype in colgroup")
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                "col" => {
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                    .Done
+                }
+                "template" => tb_step_in_head(mut tb, .StartTag(move tag))
+                _ => {
+                    if !tb_current_is_html(tb, "colgroup") {
+                        return .Done
+                    }
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTable
+                    .Reprocess { mode: .InTable, token: .StartTag(move tag) }
+                }
+            }
+            .EndTag(tag) => match tag.name {
+                "colgroup" => {
+                    if !tb_current_is_html(tb, "colgroup") {
+                        tb_error(mut tb, "unmatched </colgroup>")
+                        return .Done
+                    }
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTable
+                    .Done
+                }
+                "col" => {
+                    tb_error(mut tb, "ignored </col>")
+                    .Done
+                }
+                "template" => tb_step_in_head(mut tb, .EndTag(move tag))
+                _ => {
+                    if !tb_current_is_html(tb, "colgroup") {
+                        return .Done
+                    }
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTable
+                    .Reprocess { mode: .InTable, token: .EndTag(move tag) }
+                }
+            }
+            .Eof => tb_step_in_body(mut tb, .Eof)
+            other => {
+                if !tb_current_is_html(tb, "colgroup") {
+                    return .Done
+                }
+                let _ = tb_pop_open(mut tb)
+                tb.mode = .InTable
+                .Reprocess { mode: .InTable, token: move other }
+            }
+        }
+
+        .InTableBody => match move token {
+            .StartTag(tag) => match tag.name {
+                "tr" => {
+                    tb_clear_stack_back_to_table_body_context(mut tb)
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    tb.mode = .InRow
+                    .Done
+                }
+                "th" | "td" => {
+                    tb_error(mut tb, "cell directly inside table body")
+                    tb_clear_stack_back_to_table_body_context(mut tb)
+                    let _ = tb_insert_phantom(mut tb, "tr")
+                    tb.mode = .InRow
+                    .Reprocess { mode: .InRow, token: .StartTag(move tag) }
+                }
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" => {
+                    if !(tb_in_scope_html(tb, 3u8, "tbody")
+                        || tb_in_scope_html(tb, 3u8, "thead")
+                        || tb_in_scope_html(tb, 3u8, "tfoot"))
+                    {
+                        tb_error(mut tb, "no table body in scope")
+                        return .Done
+                    }
+                    tb_clear_stack_back_to_table_body_context(mut tb)
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTable
+                    .Reprocess { mode: .InTable, token: .StartTag(move tag) }
+                }
+                _ => tb_step_in_table(mut tb, .StartTag(move tag))
+            }
+            .EndTag(tag) => match tag.name {
+                "tbody" | "tfoot" | "thead" => {
+                    if !tb_in_scope_html(tb, 3u8, tag.name) {
+                        tb_error(mut tb, "unmatched table body end tag")
+                        return .Done
+                    }
+                    tb_clear_stack_back_to_table_body_context(mut tb)
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTable
+                    .Done
+                }
+                "table" => {
+                    if !(tb_in_scope_html(tb, 3u8, "tbody")
+                        || tb_in_scope_html(tb, 3u8, "thead")
+                        || tb_in_scope_html(tb, 3u8, "tfoot"))
+                    {
+                        tb_error(mut tb, "no table body in scope")
+                        return .Done
+                    }
+                    tb_clear_stack_back_to_table_body_context(mut tb)
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTable
+                    .Reprocess { mode: .InTable, token: .EndTag(move tag) }
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr" => {
+                    tb_error(mut tb, "ignored end tag in table body")
+                    .Done
+                }
+                _ => tb_step_in_table(mut tb, .EndTag(move tag))
+            }
+            other => tb_step_in_table(mut tb, move other)
+        }
+
+        .InRow => match move token {
+            .StartTag(tag) => match tag.name {
+                "th" | "td" => {
+                    tb_clear_stack_back_to_table_row_context(mut tb)
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    tb.mode = .InCell
+                    tb.active_formatting.push(.Marker)
+                    .Done
+                }
+                "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" => {
+                    if !tb_in_scope_html(tb, 3u8, "tr") {
+                        tb_error(mut tb, "no <tr> in scope")
+                        return .Done
+                    }
+                    tb_clear_stack_back_to_table_row_context(mut tb)
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTableBody
+                    .Reprocess { mode: .InTableBody, token: .StartTag(move tag) }
+                }
+                _ => tb_step_in_table(mut tb, .StartTag(move tag))
+            }
+            .EndTag(tag) => match tag.name {
+                "tr" => {
+                    if !tb_in_scope_html(tb, 3u8, "tr") {
+                        tb_error(mut tb, "unmatched </tr>")
+                        return .Done
+                    }
+                    tb_clear_stack_back_to_table_row_context(mut tb)
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTableBody
+                    .Done
+                }
+                "table" => {
+                    if !tb_in_scope_html(tb, 3u8, "tr") {
+                        return .Done
+                    }
+                    tb_clear_stack_back_to_table_row_context(mut tb)
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTableBody
+                    .Reprocess { mode: .InTableBody, token: .EndTag(move tag) }
+                }
+                "tbody" | "tfoot" | "thead" => {
+                    if !tb_in_scope_html(tb, 3u8, tag.name) || !tb_in_scope_html(tb, 3u8, "tr") {
+                        tb_error(mut tb, "unmatched table section end tag in row")
+                        return .Done
+                    }
+                    tb_clear_stack_back_to_table_row_context(mut tb)
+                    let _ = tb_pop_open(mut tb)
+                    tb.mode = .InTableBody
+                    .Reprocess { mode: .InTableBody, token: .EndTag(move tag) }
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" => {
+                    tb_error(mut tb, "ignored end tag in row")
+                    .Done
+                }
+                _ => tb_step_in_table(mut tb, .EndTag(move tag))
+            }
+            other => tb_step_in_table(mut tb, move other)
+        }
+
+        .InCell => match move token {
+            .StartTag(tag) => match tag.name {
+                "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {
+                    if !tb_in_table_scope_cell(tb) {
+                        tb_error(mut tb, "no cell in table scope")
+                        return .Done
+                    }
+                    tb_close_the_cell(mut tb)
+                    .Reprocess { mode: .InRow, token: .StartTag(move tag) }
+                }
+                _ => tb_step_in_body(mut tb, .StartTag(move tag))
+            }
+            .EndTag(tag) => match tag.name {
+                "td" | "th" => {
+                    if !tb_in_scope_html(tb, 3u8, tag.name) {
+                        tb_error(mut tb, "unmatched cell end tag")
+                        return .Done
+                    }
+                    tb_generate_implied_end_tags(mut tb, "", false)
+                    tb_pop_until_html(mut tb, tag.name)
+                    tb_clear_active_formatting_to_marker(mut tb)
+                    tb.mode = .InRow
+                    .Done
+                }
+                "body" | "caption" | "col" | "colgroup" | "html" => {
+                    tb_error(mut tb, "ignored end tag in cell")
+                    .Done
+                }
+                "table" | "tbody" | "tfoot" | "thead" | "tr" => {
+                    if !tb_in_scope_html(tb, 3u8, tag.name) {
+                        tb_error(mut tb, "unmatched table end tag in cell")
+                        return .Done
+                    }
+                    tb_close_the_cell(mut tb)
+                    .Reprocess { mode: .InRow, token: .EndTag(move tag) }
+                }
+                _ => tb_step_in_body(mut tb, .EndTag(move tag))
+            }
+            other => tb_step_in_body(mut tb, move other)
+        }
+
+        .InSelect => tb_step_in_select(mut tb, move token)
+
+        .InSelectInTable => match move token {
+            .StartTag(tag) => match tag.name {
+                "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
+                    tb_error(mut tb, "table start tag inside select in table")
+                    tb_pop_until_html(mut tb, "select")
+                    let next_mode = tb_reset_insertion_mode(tb)
+                    tb.mode = next_mode
+                    .Reprocess { mode: next_mode, token: .StartTag(move tag) }
+                }
+                _ => tb_step_in_select(mut tb, .StartTag(move tag))
+            }
+            .EndTag(tag) => match tag.name {
+                "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
+                    tb_error(mut tb, "table end tag inside select in table")
+                    if !tb_in_scope_html(tb, 3u8, tag.name) {
+                        return .Done
+                    }
+                    tb_pop_until_html(mut tb, "select")
+                    let next_mode = tb_reset_insertion_mode(tb)
+                    tb.mode = next_mode
+                    .Reprocess { mode: next_mode, token: .EndTag(move tag) }
+                }
+                _ => tb_step_in_select(mut tb, .EndTag(move tag))
+            }
+            other => tb_step_in_select(mut tb, move other)
+        }
+
+        .InTemplate => tb_step_in_template(mut tb, move token)
+
+        .AfterBody => match move token {
+            .Characters(text) => {
+                let (ws, rest) = split_leading_ws(text)
+                if !ws.is_empty() {
+                    let _ = tb_step_in_body(mut tb, .Characters(move ws))
+                }
+                if !rest.is_empty() {
+                    tb_error(mut tb, "content after body")
+                    tb.mode = .InBody
+                    return .Reprocess { mode: .InBody, token: .Characters(move rest) }
+                }
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment_to_html(mut tb, move text)
+                .Done
+            }
+            .Doctype(_) => {
+                tb_error(mut tb, "doctype after body")
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                _ => {
+                    tb_error(mut tb, "token after body")
+                    tb.mode = .InBody
+                    .Reprocess { mode: .InBody, token: .StartTag(move tag) }
+                }
+            }
+            .EndTag(tag) => match tag.name {
+                "html" => {
+                    if tb.is_fragment {
+                        tb_error(mut tb, "</html> in fragment")
+                    } else {
+                        tb.mode = .AfterAfterBody
+                    }
+                    .Done
+                }
+                _ => {
+                    tb_error(mut tb, "token after body")
+                    tb.mode = .InBody
+                    .Reprocess { mode: .InBody, token: .EndTag(move tag) }
+                }
+            }
+            .Eof => {
+                tb.stop = true
+                .Done
+            }
+            other => {
+                tb_error(mut tb, "token after body")
+                tb.mode = .InBody
+                .Reprocess { mode: .InBody, token: move other }
+            }
+        }
+
+        .InFrameset => match move token {
+            .Characters(text) => {
+                let (ws, _) = split_leading_ws(text)
+                if !ws.is_empty() {
+                    tb_insert_text_appropriately(mut tb, move ws)
+                }
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment(mut tb, move text)
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                "frameset" => {
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, true)
+                    .Done
+                }
+                "frame" => {
+                    let _ = tb_insert_element(mut tb, .Html, move tag.name, move tag.attrs, false)
+                    .Done
+                }
+                "noframes" => tb_step_in_head(mut tb, .StartTag(move tag))
+                _ => {
+                    tb_error(mut tb, "ignored tag in frameset")
+                    .Done
+                }
+            }
+            .EndTag(tag) => match tag.name {
+                "frameset" => {
+                    if tb.open_elements.len() <= 1u64 {
+                        tb_error(mut tb, "unmatched </frameset>")
+                    } else {
+                        let _ = tb_pop_open(mut tb)
+                        if !tb.is_fragment && !tb_current_is_html(tb, "frameset") {
+                            tb.mode = .AfterFrameset
+                        }
+                    }
+                    .Done
+                }
+                _ => {
+                    tb_error(mut tb, "ignored end tag in frameset")
+                    .Done
+                }
+            }
+            .Eof => {
+                tb.stop = true
+                .Done
+            }
+            _ => {
+                tb_error(mut tb, "ignored token in frameset")
+                .Done
+            }
+        }
+
+        .AfterFrameset => match move token {
+            .Characters(text) => {
+                let (ws, _) = split_leading_ws(text)
+                if !ws.is_empty() {
+                    tb_insert_text_appropriately(mut tb, move ws)
+                }
+                .Done
+            }
+            .Comment(text) => {
+                tb_append_comment(mut tb, move text)
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                "noframes" => tb_step_in_head(mut tb, .StartTag(move tag))
+                _ => .Done
+            }
+            .EndTag(tag) => match tag.name {
+                "html" => {
+                    tb.mode = .AfterAfterFrameset
+                    .Done
+                }
+                _ => .Done
+            }
+            .Eof => {
+                tb.stop = true
+                .Done
+            }
+            _ => .Done
+        }
+
+        .AfterAfterBody => match move token {
+            .Comment(text) => {
+                tb_append_comment_to_doc(mut tb, move text)
+                .Done
+            }
+            .Doctype(dt) => tb_step_in_body(mut tb, .Doctype(move dt))
+            .Characters(text) => {
+                let (ws, rest) = split_leading_ws(text)
+                if !ws.is_empty() {
+                    let _ = tb_step_in_body(mut tb, .Characters(move ws))
+                }
+                if !rest.is_empty() {
+                    tb_error(mut tb, "content after after body")
+                    tb.mode = .InBody
+                    return .Reprocess { mode: .InBody, token: .Characters(move rest) }
+                }
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                _ => {
+                    tb_error(mut tb, "token after after body")
+                    tb.mode = .InBody
+                    .Reprocess { mode: .InBody, token: .StartTag(move tag) }
+                }
+            }
+            .Eof => {
+                tb.stop = true
+                .Done
+            }
+            other => {
+                tb_error(mut tb, "token after after body")
+                tb.mode = .InBody
+                .Reprocess { mode: .InBody, token: move other }
+            }
+        }
+
+        .AfterAfterFrameset => match move token {
+            .Comment(text) => {
+                tb_append_comment_to_doc(mut tb, move text)
+                .Done
+            }
+            .Characters(text) => {
+                let (ws, _) = split_leading_ws(text)
+                if !ws.is_empty() {
+                    let _ = tb_step_in_body(mut tb, .Characters(move ws))
+                }
+                .Done
+            }
+            .StartTag(tag) => match tag.name {
+                "html" => tb_step_in_body(mut tb, .StartTag(move tag))
+                "noframes" => tb_step_in_head(mut tb, .StartTag(move tag))
+                _ => .Done
+            }
+            .Eof => {
+                tb.stop = true
+                .Done
+            }
+            _ => .Done
+        }
+    }
+}
+
+/// Runs the tree builder loop until a token is fully consumed (handling `Reprocess` iteratively).
+priv fn tb_process_token(mut tb: TreeBuilder, move token: Token) -> Option<TokenizerState> {
+    let ignore_lf = tb.ignore_lf
+    tb.ignore_lf = false
+
+    let cur_tok: Token = match move token {
+        .Characters(s) if ignore_lf && s.starts_with("\n") => {
+            if s.len() <= 1u64 {
+                return .None
+            }
+            Token.Characters(s[1u64..s.len()].clone())
+        }
+        other => move other
+    }
+
+    let use_foreign = tb_should_process_in_foreign(tb, cur_tok)
+    let cur_mode = tb.mode
+    let fuel: u64 = 32u64
+    let switch_state: Option<TokenizerState> = .None
+
+    while fuel > 0u64 {
+        fuel -= 1u64
+        let outcome = if use_foreign {
+            use_foreign = false
+            tb_step_foreign(mut tb, move cur_tok)
+        } else {
+            tb_step(mut tb, cur_mode, move cur_tok)
+        }
+        match move outcome {
+            .Done => break
+            .SwitchTok(st) => {
+                switch_state = .Some(st)
+                break
+            }
+            .Reprocess { mode: next_mode, token: next_tok } => {
+                cur_mode = next_mode
+                cur_tok = move next_tok
+            }
+        }
+    }
+    switch_state
+}
+
+/// Determines the initial tokenizer state for HTML fragment parsing per WHATWG §13.4 step 4.
+priv fn fragment_initial_tok_state(ns: Namespace, tag: str, scripting: bool) -> TokenizerState {
+    if ns != .Html {
+        return .Data
+    }
+    match tag {
+        "title" | "textarea" => .Rcdata
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" => .Rawtext
+        "script" => .ScriptData
+        "noscript" => if scripting { .Rawtext } else { .Data }
+        "plaintext" => .Plaintext
+        _ => .Data
+    }
+}
+
+/// Drives tokenizer + tree builder together and returns the finished `Document`.
+priv fn run_parser(mut tok: Tokenizer, move tb_in: TreeBuilder) -> Document {
+    let tb = move tb_in
+    while !tb.stop {
+        tok.set_in_foreign_content(tb_adjusted_is_foreign(tb))
+        let token = tok.next_token()
+        let is_eof = token is .Eof
+        if tb_process_token(mut tb, move token) is .Some(new_state) {
+            tok.set_state(new_state)
+        }
+        if is_eof {
+            break
+        }
+    }
+    if tb.opts.collect_errors {
+        let errs = std.mem.replace(mut tok.errors, [])
+        for e in move errs {
+            tb.doc.errors.push(move e)
+        }
+    }
+    move tb.doc
+}
+
+/// Parses a full HTML5 document string into a flat-arena `Document` using default options.
+pub fn parse(html: str) -> Document {
+    parse_with_options(html, ParseOptions {})
+}
+
+/// Parses a full HTML5 document string with custom `ParseOptions`.
+pub fn parse_with_options(html: str, opts: ParseOptions) -> Document {
+    let est_nodes = html.len() / 24u64 + 16u64
+    let cap = if est_nodes > 4096u64 { 4096u64 } else { est_nodes }
+    let tb = TreeBuilder {
+        doc: Document.with_capacity(cap, opts.max_nodes)
+        opts
+        mode: .Initial
+        orig_mode: .Initial
+        template_modes: []
+        open_elements: Vec.with_capacity<NodeId>(32u64)
+        active_formatting: []
+        head_element: .None
+        form_element: .None
+        frameset_ok: true
+        ignore_lf: false
+        foster_parenting: false
+        pending_table_text: []
+        is_fragment: false
+        context_ns: .Html
+        context_tag: ""
+        stop: false
+    }
+    let tok = Tokenizer.with_options(html, opts.collect_errors)
+    run_parser(mut tok, move tb)
+}
+
+/// Parses arbitrary bytes (decoding invalid UTF-8 sequences lossily to U+FFFD) as an HTML5 document.
+/// Guaranteed never to trap on any byte sequence.
+pub fn parse_bytes(bytes: [u8]) -> Document {
+    parse_bytes_with_options(bytes, ParseOptions {})
+}
+
+/// Parses arbitrary bytes with custom `ParseOptions`.
+pub fn parse_bytes_with_options(bytes: [u8], opts: ParseOptions) -> Document {
+    let b = std.text.Builder.with_capacity(bytes.len)
+    b.push_utf8_lossy(bytes)
+    parse_with_options(b.finish(), opts)
+}
+
+/// Parses an HTML5 fragment in the context of HTML element `context_tag` (e.g. `"div"`, `"tbody"`,
+/// `"tr"`, `"ul"`, `"textarea"`, `"svg"`). The parsed fragment nodes are attached directly under
+/// `doc.root()` per WHATWG HTML §13.4 step 14.
+pub fn parse_fragment(html: str, context_tag: str) -> Document {
+    let lower = ascii_to_lower(context_tag)
+    let ns = if lower == "svg" {
+        Namespace.Svg
+    } else if lower == "math" {
+        Namespace.MathMl
+    } else {
+        Namespace.Html
+    }
+    parse_fragment_with_options(html, context_tag, ns, ParseOptions {})
+}
+
+/// Parses an HTML5 fragment with explicit context namespace and `ParseOptions`.
+pub fn parse_fragment_with_options(
+    html: str,
+    context_tag: str,
+    context_ns: Namespace,
+    opts: ParseOptions
+) -> Document {
+    let norm_tag = if context_ns == .Html { ascii_to_lower(context_tag) } else { context_tag.clone() }
+    let est_nodes = html.len() / 24u64 + 16u64
+    let cap = if est_nodes > 4096u64 { 4096u64 } else { est_nodes }
+    let tmpl_modes: Vec<InsertionMode> = if context_ns == .Html && norm_tag == "template" {
+        [.InTemplate]
+    } else {
+        []
+    }
+    let tb = TreeBuilder {
+        doc: Document.with_capacity(cap, opts.max_nodes)
+        opts
+        mode: .Initial
+        orig_mode: .Initial
+        template_modes: move tmpl_modes
+        open_elements: Vec.with_capacity<NodeId>(32u64)
+        active_formatting: []
+        head_element: .None
+        form_element: .None
+        frameset_ok: true
+        ignore_lf: false
+        foster_parenting: false
+        pending_table_text: []
+        is_fragment: true
+        context_ns
+        context_tag: norm_tag.clone()
+        stop: false
+    }
+
+    // WHATWG §13.4 steps 5-7 & 10: create synthetic <html> root and reset insertion mode.
+    tb_create_root(mut tb, [])
+    let synth_html = if !tb.open_elements.is_empty() { tb.open_elements[0u64] } else { NodeId.root() }
+    tb.mode = tb_reset_insertion_mode(tb)
+
+    let tok = Tokenizer.with_options(html, opts.collect_errors)
+    let init_tok = fragment_initial_tok_state(context_ns, norm_tag, opts.scripting_enabled)
+    tok.set_state(init_tok)
+    if init_tok != .Data {
+        tok.set_last_start_tag(norm_tag)
+    }
+
+    let doc = run_parser(mut tok, move tb)
+    // WHATWG §13.4 step 14: return the children of synthetic <html> directly under Document root.
+    if synth_html != doc.root() {
+        dom_reparent_children(mut doc, synth_html, doc.root())
+        dom_detach(mut doc, synth_html)
+    }
+    doc
+}

@@ -1,0 +1,122 @@
+/// Exhaustive tests for WHATWG HTML5 character references (`entities.blood`):
+/// all 2,231 named entities table verification, multi-codepoint references, legacy
+/// semicolon-less references, Windows-1252 C1 replacements, surrogates/NUL/overflow,
+/// longest-match backtracking, and attribute-mode `=`/alphanumeric rules.
+namespace html5
+
+test "entities: numeric decimal and hex references" {
+    assert decode_entities("&#65;&#66;&#67;") == "ABC"
+    assert decode_entities("&#x41;&#X42;&#x0043;") == "ABC"
+    assert decode_entities("&#128512; &#x1F600; &#X1f680;") == "\u{1F600} \u{1F600} \u{1F680}"
+    // Missing semicolon still decodes per WHATWG (note: 'b'/'a' are hex digits!)
+    assert decode_entities("&#65foo &#x42xyz &#x42bar") == "Afoo Bxyz \u{42BA}r"
+    // No digits -> literal
+    assert decode_entities("&#; &#x; &#X; &#foo") == "&#; &#x; &#X; &#foo"
+}
+
+test "entities: Windows-1252 C1 replacements (0x80..=0x9F)" {
+    assert decode_entities("&#128;") == "\u{20AC}" // Euro
+    assert decode_entities("&#x80;") == "\u{20AC}"
+    assert decode_entities("&#130;") == "\u{201A}"
+    assert decode_entities("&#131;") == "\u{0192}"
+    assert decode_entities("&#132;") == "\u{201E}"
+    assert decode_entities("&#133;") == "\u{2026}" // Ellipsis
+    assert decode_entities("&#134;") == "\u{2020}"
+    assert decode_entities("&#135;") == "\u{2021}"
+    assert decode_entities("&#136;") == "\u{02C6}"
+    assert decode_entities("&#137;") == "\u{2030}"
+    assert decode_entities("&#138;") == "\u{0160}"
+    assert decode_entities("&#139;") == "\u{2039}"
+    assert decode_entities("&#140;") == "\u{0152}"
+    assert decode_entities("&#142;") == "\u{017D}"
+    assert decode_entities("&#145;") == "\u{2018}" // Left single quote
+    assert decode_entities("&#146;") == "\u{2019}" // Right single quote
+    assert decode_entities("&#147;") == "\u{201C}" // Left double quote
+    assert decode_entities("&#148;") == "\u{201D}" // Right double quote
+    assert decode_entities("&#149;") == "\u{2022}" // Bullet
+    assert decode_entities("&#150;") == "\u{2013}" // En dash
+    assert decode_entities("&#151;") == "\u{2014}" // Em dash
+    assert decode_entities("&#152;") == "\u{02DC}"
+    assert decode_entities("&#153;") == "\u{2122}" // TM
+    assert decode_entities("&#154;") == "\u{0161}"
+    assert decode_entities("&#155;") == "\u{203A}"
+    assert decode_entities("&#156;") == "\u{0153}"
+    assert decode_entities("&#158;") == "\u{017E}"
+    assert decode_entities("&#159;") == "\u{0178}"
+    // Unmapped C1 positions stay at their raw code points
+    assert decode_entities("&#129;") == "\u{0081}"
+    assert decode_entities("&#141;") == "\u{008D}"
+    assert decode_entities("&#143;") == "\u{008F}"
+    assert decode_entities("&#144;") == "\u{0090}"
+    assert decode_entities("&#157;") == "\u{009D}"
+}
+
+test "entities: invalid numeric code points map to U+FFFD" {
+    assert decode_entities("&#0;") == "\u{FFFD}"
+    assert decode_entities("&#x00;") == "\u{FFFD}"
+    assert decode_entities("&#xD800;") == "\u{FFFD}"
+    assert decode_entities("&#xDFFF;") == "\u{FFFD}"
+    assert decode_entities("&#x110000;") == "\u{FFFD}"
+    assert decode_entities("&#99999999999999999999999;") == "\u{FFFD}"
+    assert decode_entities("&#xFFFFFFFFFFFFFFFF;") == "\u{FFFD}"
+}
+
+test "entities: common, rare, and two-codepoint named references" {
+    assert decode_entities("&amp;&lt;&gt;&quot;&apos;") == "&<>\"'"
+    assert decode_entities("&nbsp;&copy;&reg;&euro;&mdash;&ndash;&hellip;") == "\u{00A0}\u{00A9}\u{00AE}\u{20AC}\u{2014}\u{2013}\u{2026}"
+    assert decode_entities("&alpha;&beta;&Omega;&hearts;&infin;") == "\u{03B1}\u{03B2}\u{03A9}\u{2665}\u{221E}"
+    // Longest entity in WHATWG (32 chars)
+    assert decode_entities("&CounterClockwiseContourIntegral;") == "\u{2233}"
+    // Multi-codepoint entities
+    assert decode_entities("&acE;") == "\u{223E}\u{0333}"
+    assert decode_entities("&NotEqualTilde;") == "\u{2242}\u{0338}"
+    assert decode_entities("&fjlig;") == "fj"
+    assert decode_entities("&ThickSpace;") == "\u{205F}\u{200A}"
+    assert decode_entities("&nvlt;") == "<\u{20D2}"
+}
+
+test "entities: legacy semicolon-less references and longest-match backtracking" {
+    assert decode_entities("&amp &lt &gt &quot &copy &nbsp &reg &not") == "& < > \" \u{00A9} \u{00A0} \u{00AE} \u{00AC}"
+    assert decode_entities("&AElig &aacute &Eacute") == "\u{00C6} \u{00E1} \u{00C9}"
+    // Classic WHATWG backtracking example: &notit; -> ¬it; while &notin; -> ∉
+    assert decode_entities("&notit;") == "\u{00AC}it;"
+    assert decode_entities("&notin;") == "\u{2209}"
+    assert decode_entities("&not;it") == "\u{00AC}it"
+    assert decode_entities("&Iacute") == "\u{00CD}"
+    assert decode_entities("&Iacutex") == "\u{00CD}x"
+    assert decode_entities("&unknown; &; & ") == "&unknown; &; & "
+}
+
+test "entities: attribute-mode equals and alphanumeric suppression rule" {
+    // In attribute values, legacy references without ';' followed by '=' or ASCII alnum do NOT expand
+    let doc = parse("<a href=\"?a=1&copy=2&reg3=4&amp=5&notit=6&copy;=7&amp;x=8\">link</a>")
+    let links = doc.get_elements_by_tag_name("a")
+    assert links.len() == 1u64
+    let .Some(href) = doc.get_attr(links[0u64], "href") else {
+        assert false
+        return
+    }
+    assert href == "?a=1&copy=2&reg3=4&amp=5&notit=6\u{00A9}=7&x=8"
+}
+
+test "entities: all 2231 table entries round-trip via match_named_entity" {
+    assert NAMED_ENTITY_COUNT == 2231u64
+    let i: u64 = 0u64
+    while i < NAMED_ENTITY_COUNT {
+        let off = entity_name_offset(i)
+        let len = entity_name_len(i)
+        assert len > 0u64 && len <= 32u64
+        let cp1 = entity_cp1(i)
+        let cp2 = entity_cp2(i)
+        assert cp1 != 0u32
+        let slice = ENTITY_NAMES[off..(off + len)]
+        let .Some(m) = match_named_entity(slice, 0u64, false) else {
+            assert false
+            return
+        }
+        assert m.consumed == len
+        assert m.cp1 == cp1
+        assert m.cp2 == cp2
+        i += 1u64
+    }
+}

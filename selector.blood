@@ -1,0 +1,1090 @@
+/// Embedded CSS Selectors Level 3/4 Parser & Right-to-Left Flat-Arena Matcher
+/// (`doc.select`, `doc.select_one`, `doc.select_from`, `doc.matches`, `SelectorList.parse`).
+/// Supports type, `*`, `#id`, `.class`, `[attr]` / `=` / `~=` / `|=` / `^=` / `$=` / `*=` (with `i`/`s`),
+/// combinators (` `, `>`, `+`, `~`), selector lists (`,`), and pseudo-classes (`:first-child`,
+/// `:last-child`, `:only-child`, `:nth-child(an+b)`, `:nth-last-child(an+b)`, `:first-of-type`,
+/// `:last-of-type`, `:only-of-type`, `:empty`, `:root`, `:not(...)`, `:is(...)`, `:where(...)`).
+namespace html5
+
+/// Error returned when parsing a malformed CSS selector.
+@derive(Eq, Show)
+pub enum SelectorError {
+    EmptySelector
+    UnexpectedToken { pos: u64, msg: str }
+    UnclosedBracket { pos: u64 }
+    UnclosedParen { pos: u64 }
+    InvalidNth { pos: u64, msg: str }
+    UnsupportedPseudo { pos: u64, name: str }
+    NestingTooDeep
+}
+
+/// Attribute selector comparison operator.
+@derive(Copy, Eq, Show)
+pub enum AttrOp {
+    Exists
+    Exact
+    Includes
+    DashMatch
+    Prefix
+    Suffix
+    Substring
+}
+
+/// Single `[attr...]` selector predicate.
+@derive(Eq, Show)
+pub struct AttrSelector {
+    pub name: str
+    pub op: AttrOp
+    pub value: str
+    pub case_insensitive: bool
+}
+
+/// Combinator linking two compound selectors.
+@derive(Copy, Eq, Show)
+pub enum Combinator {
+    Descendant
+    Child
+    AdjacentSibling
+    GeneralSibling
+}
+
+/// Structural or functional CSS pseudo-class.
+@derive(Eq, Show)
+pub enum PseudoClass {
+    FirstChild
+    LastChild
+    OnlyChild
+    NthChild { a: i64, b: i64 }
+    NthLastChild { a: i64, b: i64 }
+    FirstOfType
+    LastOfType
+    OnlyOfType
+    Empty
+    Root
+    Not { list: SelectorList }
+    Is { list: SelectorList }
+}
+
+/// Sequence of simple selectors that must all match the same element.
+@derive(Eq, Show)
+pub struct CompoundSelector {
+    pub tag: Option<str>
+    pub ids: Vec<str>
+    pub classes: Vec<str>
+    pub attrs: Vec<AttrSelector>
+    pub pseudos: Vec<PseudoClass>
+}
+
+/// Chain of compound selectors connected by combinators (matched right-to-left).
+@derive(Eq, Show)
+pub struct ComplexSelector {
+    pub compounds: Vec<CompoundSelector>
+    pub combinators: Vec<Combinator>
+}
+
+/// Pre-compiled comma-separated CSS selector list.
+@derive(Eq, Show)
+pub struct SelectorList {
+    pub selectors: Vec<ComplexSelector>
+}
+
+// --- Selector Lexer / Parser ---
+
+priv struct SelParser {
+    priv input: str
+    priv pos: u64
+    priv depth: u64
+}
+
+@inline
+priv fn is_css_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+}
+
+@inline
+priv fn is_css_ident_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+        || b >= 128u8
+}
+
+priv fn sp_skip_ws(mut p: SelParser) -> bool {
+    let bytes: [u8] = p.input
+    let start = p.pos
+    while p.pos < bytes.len && is_css_ws(bytes[p.pos]) {
+        p.pos += 1u64
+    }
+    p.pos > start
+}
+
+priv fn sp_parse_ident(mut p: SelParser) -> str fails { SelectorError } {
+    let bytes: [u8] = p.input
+    let n = bytes.len
+    let start = p.pos
+    let out = std.text.Builder.new()
+    let has_esc = false
+
+    while p.pos < n {
+        let b = bytes[p.pos]
+        if b == 92u8 {
+            if !has_esc {
+                has_esc = true
+                if p.pos > start {
+                    out.push_str_range(p.input, start, p.pos - start)
+                }
+            }
+            p.pos += 1u64
+            if p.pos >= n {
+                fail .UnexpectedToken { pos: p.pos, msg: "trailing backslash in identifier" }
+            }
+            let eb = bytes[p.pos]
+            if eb < 128u8 {
+                out.push_byte(eb)
+                p.pos += 1u64
+            } else {
+                let cstart = p.pos
+                p.pos += 1u64
+                while p.pos < n && (bytes[p.pos] & 0xC0u8) == 0x80u8 {
+                    p.pos += 1u64
+                }
+                out.push_str_range(p.input, cstart, p.pos - cstart)
+            }
+        } else if is_css_ident_char(b) {
+            if has_esc {
+                if b < 128u8 {
+                    out.push_byte(b)
+                    p.pos += 1u64
+                } else {
+                    let cstart = p.pos
+                    p.pos += 1u64
+                    while p.pos < n && (bytes[p.pos] & 0xC0u8) == 0x80u8 {
+                        p.pos += 1u64
+                    }
+                    out.push_str_range(p.input, cstart, p.pos - cstart)
+                }
+            } else {
+                p.pos += 1u64
+            }
+        } else {
+            break
+        }
+    }
+    if p.pos == start {
+        fail .UnexpectedToken { pos: start, msg: "expected identifier" }
+    }
+    if has_esc {
+        out.finish()
+    } else {
+        p.input[start..p.pos].clone()
+    }
+}
+
+priv fn sp_parse_quoted_string(mut p: SelParser, quote: u8) -> str fails { SelectorError } {
+    let bytes: [u8] = p.input
+    let n = bytes.len
+    let open_pos = p.pos
+    p.pos += 1u64
+    let out = std.text.Builder.new()
+    let run_start = p.pos
+    while p.pos < n {
+        let b = bytes[p.pos]
+        if b == quote {
+            if p.pos > run_start {
+                out.push_str_range(p.input, run_start, p.pos - run_start)
+            }
+            p.pos += 1u64
+            return out.finish()
+        } else if b == 92u8 {
+            if p.pos > run_start {
+                out.push_str_range(p.input, run_start, p.pos - run_start)
+            }
+            p.pos += 1u64
+            if p.pos >= n {
+                fail .UnexpectedToken { pos: open_pos, msg: "unterminated string escape" }
+            }
+            let eb = bytes[p.pos]
+            if eb < 128u8 {
+                out.push_byte(eb)
+                p.pos += 1u64
+            } else {
+                let cstart = p.pos
+                p.pos += 1u64
+                while p.pos < n && (bytes[p.pos] & 0xC0u8) == 0x80u8 {
+                    p.pos += 1u64
+                }
+                out.push_str_range(p.input, cstart, p.pos - cstart)
+            }
+            run_start = p.pos
+        } else {
+            p.pos += 1u64
+        }
+    }
+    fail .UnexpectedToken { pos: open_pos, msg: "unterminated quoted string" }
+}
+
+priv fn sp_parse_attr(mut p: SelParser) -> AttrSelector fails { SelectorError } {
+    let bytes: [u8] = p.input
+    let n = bytes.len
+    let bracket_pos = p.pos
+    p.pos += 1u64 // skip '['
+    let _ = sp_skip_ws(mut p)
+    let name = sp_parse_ident(mut p)?
+    let _ = sp_skip_ws(mut p)
+
+    if p.pos >= n {
+        fail .UnclosedBracket { pos: bracket_pos }
+    }
+    if bytes[p.pos] == 93u8 {
+        p.pos += 1u64
+        return AttrSelector { name: move name, op: .Exists, value: "", case_insensitive: false }
+    }
+
+    let op: AttrOp = if bytes[p.pos] == 61u8 {
+        p.pos += 1u64
+        .Exact
+    } else if p.pos + 1u64 < n && bytes[p.pos + 1u64] == 61u8 {
+        let first = bytes[p.pos]
+        p.pos += 2u64
+        if first == 126u8 {
+            .Includes
+        } else if first == 124u8 {
+            .DashMatch
+        } else if first == 94u8 {
+            .Prefix
+        } else if first == 36u8 {
+            .Suffix
+        } else if first == 42u8 {
+            .Substring
+        } else {
+            fail .UnexpectedToken { pos: p.pos - 2u64, msg: "invalid attribute operator" }
+        }
+    } else {
+        fail .UnexpectedToken { pos: p.pos, msg: "expected attribute operator or ']'" }
+    }
+
+    let _ = sp_skip_ws(mut p)
+    if p.pos >= n {
+        fail .UnclosedBracket { pos: bracket_pos }
+    }
+    let vb = bytes[p.pos]
+    let value = if vb == 34u8 || vb == 39u8 {
+        sp_parse_quoted_string(mut p, vb)?
+    } else {
+        sp_parse_ident(mut p)?
+    }
+
+    let _ = sp_skip_ws(mut p)
+    let ci = false
+    if p.pos < n && bytes[p.pos] != 93u8 {
+        let fb = bytes[p.pos]
+        if fb == 105u8 || fb == 73u8 {
+            ci = true
+            p.pos += 1u64
+            let _ = sp_skip_ws(mut p)
+        } else if fb == 115u8 || fb == 83u8 {
+            ci = false
+            p.pos += 1u64
+            let _ = sp_skip_ws(mut p)
+        } else {
+            fail .UnexpectedToken { pos: p.pos, msg: "unexpected attribute modifier flag" }
+        }
+    }
+
+    if p.pos >= n || bytes[p.pos] != 93u8 {
+        fail .UnclosedBracket { pos: bracket_pos }
+    }
+    p.pos += 1u64
+    AttrSelector { name: move name, op, value: move value, case_insensitive: ci }
+}
+
+/// Parses signed decimal integer inside an `An+B` expression.
+priv fn parse_nth_int(s: str, from: u64, to: u64, err_pos: u64) -> i64 fails { SelectorError } {
+    let bytes: [u8] = s
+    if from >= to {
+        fail .InvalidNth { pos: err_pos, msg: "empty integer in An+B" }
+    }
+    let p = from
+    let neg = false
+    if bytes[p] == 45u8 {
+        neg = true
+        p += 1u64
+    } else if bytes[p] == 43u8 {
+        p += 1u64
+    }
+    if p >= to {
+        fail .InvalidNth { pos: err_pos, msg: "missing digits in An+B" }
+    }
+    let acc: i64 = 0i64
+    while p < to {
+        let b = bytes[p]
+        if b < 48u8 || b > 57u8 {
+            fail .InvalidNth { pos: err_pos, msg: "invalid digit in An+B" }
+        }
+        if acc > 1000000000i64 {
+            fail .InvalidNth { pos: err_pos, msg: "An+B integer overflow" }
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        p += 1u64
+    }
+    if neg { 0i64 - acc } else { acc }
+}
+
+/// Parses CSS `<an+b>` syntax (`odd`, `even`, `3`, `2n+1`, `-n+3`, `2n - 1`, etc.).
+priv fn parse_an_plus_b(raw: str, err_pos: u64) -> (i64, i64) fails { SelectorError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .InvalidNth { pos: err_pos, msg: "empty An+B expression" }
+    }
+    if ascii_eq_ci(trimmed, "odd") {
+        return (2i64, 1i64)
+    }
+    if ascii_eq_ci(trimmed, "even") {
+        return (2i64, 0i64)
+    }
+
+    // Locate 'n' or 'N'
+    let bytes: [u8] = trimmed
+    let n = bytes.len
+    let n_pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == 110u8 || bytes[i] == 78u8 {
+            n_pos = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+
+    let .Some(np) = n_pos else {
+        let b_val = parse_nth_int(trimmed, 0u64, n, err_pos)?
+        return (0i64, b_val)
+    }
+
+    let a_val: i64 = if np == 0u64 {
+        1i64
+    } else if np == 1u64 && bytes[0u64] == 43u8 {
+        1i64
+    } else if np == 1u64 && bytes[0u64] == 45u8 {
+        -1i64
+    } else {
+        parse_nth_int(trimmed, 0u64, np, err_pos)?
+    }
+
+    let p = np + 1u64
+    while p < n && is_css_ws(bytes[p]) {
+        p += 1u64
+    }
+    if p >= n {
+        return (a_val, 0i64)
+    }
+    let sign_b = bytes[p]
+    if sign_b != 43u8 && sign_b != 45u8 {
+        fail .InvalidNth { pos: err_pos, msg: "expected '+' or '-' after 'n'" }
+    }
+    let neg_b = sign_b == 45u8
+    p += 1u64
+    while p < n && is_css_ws(bytes[p]) {
+        p += 1u64
+    }
+    if p >= n || bytes[p] < 48u8 || bytes[p] > 57u8 {
+        fail .InvalidNth { pos: err_pos, msg: "expected digits after sign in An+B" }
+    }
+    let mag = parse_nth_int(trimmed, p, n, err_pos)?
+    let b_val = if neg_b { 0i64 - mag } else { mag }
+    (a_val, b_val)
+}
+
+priv fn sp_parse_pseudo(mut p: SelParser) -> PseudoClass fails { SelectorError } {
+    let bytes: [u8] = p.input
+    let n = bytes.len
+    let colon_pos = p.pos
+    p.pos += 1u64 // skip ':'
+    if p.pos < n && bytes[p.pos] == 58u8 {
+        fail .UnsupportedPseudo { pos: colon_pos, name: "::pseudo-element" }
+    }
+    let raw_name = sp_parse_ident(mut p)?
+    let name = ascii_to_lower(raw_name)
+
+    if p.pos < n && bytes[p.pos] == 40u8 {
+        let open_pos = p.pos
+        p.pos += 1u64
+        if name == "not" || name == "is" || name == "where" {
+            if p.depth >= 16u64 {
+                fail .NestingTooDeep
+            }
+            p.depth += 1u64
+            let inner = sp_parse_selector_list_until_paren(mut p, open_pos)?
+            p.depth -= 1u64
+            if name == "not" {
+                return .Not { list: move inner }
+            }
+            return .Is { list: move inner }
+        }
+        if name == "nth-child" || name == "nth-last-child" {
+            let arg_start = p.pos
+            while p.pos < n && bytes[p.pos] != 41u8 {
+                p.pos += 1u64
+            }
+            if p.pos >= n {
+                fail .UnclosedParen { pos: open_pos }
+            }
+            let arg = p.input[arg_start..p.pos].clone()
+            p.pos += 1u64 // skip ')'
+            let (a, b) = parse_an_plus_b(arg, arg_start)?
+            if name == "nth-child" {
+                return .NthChild { a, b }
+            }
+            return .NthLastChild { a, b }
+        }
+        fail .UnsupportedPseudo { pos: colon_pos, name: move name }
+    }
+
+    match name {
+        "first-child" => .FirstChild
+        "last-child" => .LastChild
+        "only-child" => .OnlyChild
+        "first-of-type" => .FirstOfType
+        "last-of-type" => .LastOfType
+        "only-of-type" => .OnlyOfType
+        "empty" => .Empty
+        "root" => .Root
+        _ => fail .UnsupportedPseudo { pos: colon_pos, name: move name }
+    }
+}
+
+priv fn sp_parse_compound(mut p: SelParser) -> CompoundSelector fails { SelectorError } {
+    let bytes: [u8] = p.input
+    let n = bytes.len
+    let tag: Option<str> = .None
+    let ids: Vec<str> = []
+    let classes: Vec<str> = []
+    let attrs: Vec<AttrSelector> = []
+    let pseudos: Vec<PseudoClass> = []
+    let parsed_any = false
+
+    // Optional type or universal selector at start of compound
+    if p.pos < n {
+        let b = bytes[p.pos]
+        if b == 42u8 {
+            p.pos += 1u64
+            parsed_any = true
+        } else if is_css_ident_char(b) || b == 92u8 {
+            let t = sp_parse_ident(mut p)?
+            tag = .Some(move t)
+            parsed_any = true
+        }
+    }
+
+    while p.pos < n {
+        let b = bytes[p.pos]
+        if b == 35u8 {
+            p.pos += 1u64
+            let id_str = sp_parse_ident(mut p)?
+            ids.push(move id_str)
+            parsed_any = true
+        } else if b == 46u8 {
+            p.pos += 1u64
+            let cls = sp_parse_ident(mut p)?
+            classes.push(move cls)
+            parsed_any = true
+        } else if b == 91u8 {
+            let attr = sp_parse_attr(mut p)?
+            attrs.push(move attr)
+            parsed_any = true
+        } else if b == 58u8 {
+            let ps = sp_parse_pseudo(mut p)?
+            pseudos.push(move ps)
+            parsed_any = true
+        } else {
+            break
+        }
+    }
+
+    if !parsed_any {
+        fail .UnexpectedToken { pos: p.pos, msg: "expected selector" }
+    }
+    CompoundSelector {
+        tag: move tag
+        ids: move ids
+        classes: move classes
+        attrs: move attrs
+        pseudos: move pseudos
+    }
+}
+
+priv fn sp_parse_complex(mut p: SelParser, stop_on_paren: bool) -> ComplexSelector fails { SelectorError } {
+    let bytes: [u8] = p.input
+    let n = bytes.len
+    let _ = sp_skip_ws(mut p)
+    let compounds: Vec<CompoundSelector> = []
+    let combinators: Vec<Combinator> = []
+
+    let first = sp_parse_compound(mut p)?
+    compounds.push(move first)
+
+    while p.pos < n {
+        let had_ws = sp_skip_ws(mut p)
+        if p.pos >= n {
+            break
+        }
+        let b = bytes[p.pos]
+        if b == 44u8 || (stop_on_paren && b == 41u8) {
+            break
+        }
+        let comb: Combinator = if b == 62u8 {
+            p.pos += 1u64
+            let _ = sp_skip_ws(mut p)
+            .Child
+        } else if b == 43u8 {
+            p.pos += 1u64
+            let _ = sp_skip_ws(mut p)
+            .AdjacentSibling
+        } else if b == 126u8 {
+            p.pos += 1u64
+            let _ = sp_skip_ws(mut p)
+            .GeneralSibling
+        } else if had_ws {
+            .Descendant
+        } else {
+            fail .UnexpectedToken { pos: p.pos, msg: "unexpected character in selector" }
+        }
+        let next_comp = sp_parse_compound(mut p)?
+        combinators.push(comb)
+        compounds.push(move next_comp)
+    }
+
+    ComplexSelector { compounds: move compounds, combinators: move combinators }
+}
+
+priv fn sp_parse_selector_list_until_paren(mut p: SelParser, open_pos: u64) -> SelectorList fails { SelectorError } {
+    let bytes: [u8] = p.input
+    let n = bytes.len
+    let _ = sp_skip_ws(mut p)
+    if p.pos >= n {
+        fail .UnclosedParen { pos: open_pos }
+    }
+    if bytes[p.pos] == 41u8 {
+        fail .EmptySelector
+    }
+    let selectors: Vec<ComplexSelector> = []
+    while true {
+        let c = sp_parse_complex(mut p, true)?
+        selectors.push(move c)
+        let _ = sp_skip_ws(mut p)
+        if p.pos >= n {
+            fail .UnclosedParen { pos: open_pos }
+        }
+        if bytes[p.pos] == 44u8 {
+            p.pos += 1u64
+            let _ = sp_skip_ws(mut p)
+            continue
+        }
+        if bytes[p.pos] == 41u8 {
+            p.pos += 1u64
+            break
+        }
+        fail .UnexpectedToken { pos: p.pos, msg: "expected ',' or ')'" }
+    }
+    SelectorList { selectors: move selectors }
+}
+
+/// Parses a CSS selector list (e.g. `"div.card > a[href^='https']:first-child, span#ok"`).
+pub fn SelectorList.parse(input: str) -> SelectorList fails { SelectorError } {
+    let p = SelParser { input: input.clone(), pos: 0u64, depth: 0u64 }
+    let bytes: [u8] = p.input
+    let n = bytes.len
+    let _ = sp_skip_ws(mut p)
+    if p.pos >= n {
+        fail .EmptySelector
+    }
+    let selectors: Vec<ComplexSelector> = []
+    while true {
+        let c = sp_parse_complex(mut p, false)?
+        selectors.push(move c)
+        let _ = sp_skip_ws(mut p)
+        if p.pos >= n {
+            break
+        }
+        if bytes[p.pos] == 44u8 {
+            p.pos += 1u64
+            let _ = sp_skip_ws(mut p)
+            if p.pos >= n {
+                fail .UnexpectedToken { pos: p.pos, msg: "trailing comma in selector list" }
+            }
+            continue
+        }
+        fail .UnexpectedToken { pos: p.pos, msg: "unexpected trailing input in selector" }
+    }
+    SelectorList { selectors: move selectors }
+}
+
+// --- Selector Matching Engine ---
+
+priv fn str_eq_opt_ci(a: str, b: str, ci: bool) -> bool {
+    if ci { ascii_eq_ci(a, b) } else { a == b }
+}
+
+priv fn str_starts_with_opt_ci(haystack: str, needle: str, ci: bool) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if hb.len < nb.len {
+        return false
+    }
+    if !ci {
+        return haystack.starts_with(needle)
+    }
+    let i: u64 = 0u64
+    while i < nb.len {
+        if ascii_lower_byte(hb[i]) != ascii_lower_byte(nb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn str_ends_with_opt_ci(haystack: str, needle: str, ci: bool) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if hb.len < nb.len {
+        return false
+    }
+    if !ci {
+        return haystack.ends_with(needle)
+    }
+    let off = hb.len - nb.len
+    let i: u64 = 0u64
+    while i < nb.len {
+        if ascii_lower_byte(hb[off + i]) != ascii_lower_byte(nb[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn str_contains_opt_ci(haystack: str, needle: str, ci: bool) -> bool {
+    if !ci {
+        return haystack.contains(needle)
+    }
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len == 0u64 {
+        return true
+    }
+    if hb.len < nb.len {
+        return false
+    }
+    let limit = hb.len - nb.len
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0u64
+        while j < nb.len {
+            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn attr_includes_word(val: str, word: str, ci: bool) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    let wb: [u8] = word
+    let k: u64 = 0u64
+    while k < wb.len {
+        if is_html_ws(wb[k]) {
+            return false
+        }
+        k += 1u64
+    }
+    let vb: [u8] = val
+    let vn = vb.len
+    let wn = wb.len
+    let i: u64 = 0u64
+    while i < vn {
+        while i < vn && is_html_ws(vb[i]) {
+            i += 1u64
+        }
+        let start = i
+        while i < vn && !is_html_ws(vb[i]) {
+            i += 1u64
+        }
+        if i - start == wn {
+            let ok = true
+            let j: u64 = 0u64
+            while j < wn {
+                let ca = vb[start + j]
+                let cb = wb[j]
+                let eq = if ci { ascii_lower_byte(ca) == ascii_lower_byte(cb) } else { ca == cb }
+                if !eq {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn match_attr_selector(doc: Document, node: NodeId, sel: AttrSelector) -> bool {
+    let .Some(val) = doc.get_attr(node, sel.name) else {
+        return false
+    }
+    match sel.op {
+        .Exists => true
+        .Exact => str_eq_opt_ci(val, sel.value, sel.case_insensitive)
+        .Includes => attr_includes_word(val, sel.value, sel.case_insensitive)
+        .DashMatch => {
+            if str_eq_opt_ci(val, sel.value, sel.case_insensitive) {
+                return true
+            }
+            let vb: [u8] = val
+            let sb: [u8] = sel.value
+            vb.len > sb.len && vb[sb.len] == 45u8 && str_starts_with_opt_ci(val, sel.value, sel.case_insensitive)
+        }
+        .Prefix => !sel.value.is_empty() && str_starts_with_opt_ci(val, sel.value, sel.case_insensitive)
+        .Suffix => !sel.value.is_empty() && str_ends_with_opt_ci(val, sel.value, sel.case_insensitive)
+        .Substring => !sel.value.is_empty() && str_contains_opt_ci(val, sel.value, sel.case_insensitive)
+    }
+}
+
+priv fn nth_matches(idx_1based: i64, a: i64, b: i64) -> bool {
+    if a == 0i64 {
+        return idx_1based == b
+    }
+    let diff = idx_1based - b
+    if a > 0i64 {
+        diff >= 0i64 && (diff % a) == 0i64
+    } else {
+        let neg_a = 0i64 - a
+        diff <= 0i64 && ((0i64 - diff) % neg_a) == 0i64
+    }
+}
+
+priv fn prev_element_sibling(doc: Document, node: NodeId) -> Option<NodeId> {
+    let cur = doc.prev_sibling(node)
+    while cur is .Some(cid) {
+        if doc.is_element(cid) {
+            return .Some(cid)
+        }
+        cur = doc.prev_sibling(cid)
+    }
+    .None
+}
+
+priv fn next_element_sibling(doc: Document, node: NodeId) -> Option<NodeId> {
+    let cur = doc.next_sibling(node)
+    while cur is .Some(cid) {
+        if doc.is_element(cid) {
+            return .Some(cid)
+        }
+        cur = doc.next_sibling(cid)
+    }
+    .None
+}
+
+priv fn element_child_index_1based(doc: Document, node: NodeId) -> i64 {
+    let count: i64 = 1i64
+    let cur = doc.prev_sibling(node)
+    while cur is .Some(cid) {
+        if doc.is_element(cid) {
+            count += 1i64
+        }
+        cur = doc.prev_sibling(cid)
+    }
+    count
+}
+
+priv fn element_child_index_from_end_1based(doc: Document, node: NodeId) -> i64 {
+    let count: i64 = 1i64
+    let cur = doc.next_sibling(node)
+    while cur is .Some(cid) {
+        if doc.is_element(cid) {
+            count += 1i64
+        }
+        cur = doc.next_sibling(cid)
+    }
+    count
+}
+
+priv fn same_elem_type(doc: Document, a: NodeId, b: NodeId) -> bool {
+    let aidx = a.id.to_u64()
+    let bidx = b.id.to_u64()
+    if aidx >= doc.nodes.len() || bidx >= doc.nodes.len() {
+        return false
+    }
+    match doc.nodes[aidx].data {
+        .Element { ns: ans, tag: atag, .. } => match doc.nodes[bidx].data {
+            .Element { ns: bns, tag: btag, .. } => ans == bns && atag == btag
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn match_pseudo(doc: Document, node: NodeId, ps: PseudoClass) -> bool {
+    match ps {
+        .FirstChild => prev_element_sibling(doc, node).is_none()
+        .LastChild => next_element_sibling(doc, node).is_none()
+        .OnlyChild => prev_element_sibling(doc, node).is_none() && next_element_sibling(doc, node).is_none()
+        .NthChild { a, b } => nth_matches(element_child_index_1based(doc, node), a, b)
+        .NthLastChild { a, b } => nth_matches(element_child_index_from_end_1based(doc, node), a, b)
+        .FirstOfType => {
+            let cur = doc.prev_sibling(node)
+            while cur is .Some(cid) {
+                if same_elem_type(doc, node, cid) {
+                    return false
+                }
+                cur = doc.prev_sibling(cid)
+            }
+            true
+        }
+        .LastOfType => {
+            let cur = doc.next_sibling(node)
+            while cur is .Some(cid) {
+                if same_elem_type(doc, node, cid) {
+                    return false
+                }
+                cur = doc.next_sibling(cid)
+            }
+            true
+        }
+        .OnlyOfType => {
+            let cur = doc.prev_sibling(node)
+            while cur is .Some(cid) {
+                if same_elem_type(doc, node, cid) {
+                    return false
+                }
+                cur = doc.prev_sibling(cid)
+            }
+            let cur2 = doc.next_sibling(node)
+            while cur2 is .Some(cid) {
+                if same_elem_type(doc, node, cid) {
+                    return false
+                }
+                cur2 = doc.next_sibling(cid)
+            }
+            true
+        }
+        .Empty => {
+            let cur = doc.first_child(node)
+            while cur is .Some(cid) {
+                match doc.nodes[cid.id.to_u64()].data {
+                    .Element { .. } => return false
+                    .Text { text } if !text.is_empty() => return false
+                    _ => ()
+                }
+                cur = doc.next_sibling(cid)
+            }
+            true
+        }
+        .Root => doc.parent(node) == .Some(doc.root())
+        .Not { list } => !list.matches(doc, node)
+        .Is { list } => list.matches(doc, node)
+    }
+}
+
+priv fn match_compound(doc: Document, node: NodeId, comp: CompoundSelector) -> bool {
+    let idx = node.id.to_u64()
+    if idx >= doc.nodes.len() {
+        return false
+    }
+    let elem_ns = Namespace.Html
+    let matched_elem = false
+    match doc.nodes[idx].data {
+        .Element { ns, tag, .. } => {
+            elem_ns = ns
+            matched_elem = true
+            if comp.tag is .Some(want_tag) {
+                let tag_ok = if elem_ns == .Html {
+                    ascii_eq_ci(tag, want_tag)
+                } else {
+                    tag == want_tag
+                }
+                if !tag_ok {
+                    return false
+                }
+            }
+        }
+        _ => ()
+    }
+    if !matched_elem {
+        return false
+    }
+
+    for want_id in comp.ids {
+        let .Some(got_id) = doc.get_attr(node, "id") else {
+            return false
+        }
+        if got_id != want_id {
+            return false
+        }
+    }
+    for want_cls in comp.classes {
+        if !doc.has_class(node, want_cls) {
+            return false
+        }
+    }
+    for attr_sel in comp.attrs {
+        if !match_attr_selector(doc, node, attr_sel) {
+            return false
+        }
+    }
+    for ps in comp.pseudos {
+        if !match_pseudo(doc, node, ps) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_complex_at(doc: Document, node: NodeId, sel: ComplexSelector, comp_idx: u64) -> bool {
+    if !match_compound(doc, node, sel.compounds[comp_idx]) {
+        return false
+    }
+    if comp_idx == 0u64 {
+        return true
+    }
+    let comb = sel.combinators[comp_idx - 1u64]
+    let next_idx = comp_idx - 1u64
+    match comb {
+        .Child => {
+            let .Some(p) = doc.parent(node) else {
+                return false
+            }
+            if !doc.is_element(p) {
+                return false
+            }
+            match_complex_at(doc, p, sel, next_idx)
+        }
+        .Descendant => {
+            let cur = doc.parent(node)
+            while cur is .Some(p) {
+                if doc.is_element(p) && match_complex_at(doc, p, sel, next_idx) {
+                    return true
+                }
+                cur = doc.parent(p)
+            }
+            false
+        }
+        .AdjacentSibling => {
+            let .Some(prev) = prev_element_sibling(doc, node) else {
+                return false
+            }
+            match_complex_at(doc, prev, sel, next_idx)
+        }
+        .GeneralSibling => {
+            let cur = prev_element_sibling(doc, node)
+            while cur is .Some(prev) {
+                if match_complex_at(doc, prev, sel, next_idx) {
+                    return true
+                }
+                cur = prev_element_sibling(doc, prev)
+            }
+            false
+        }
+    }
+}
+
+/// Returns whether element `node` matches any selector in `sels`.
+pub fn SelectorList.matches(sels: SelectorList, doc: Document, node: NodeId) -> bool {
+    if !doc.is_element(node) {
+        return false
+    }
+    for complex in sels.selectors {
+        if !complex.compounds.is_empty() {
+            if match_complex_at(doc, node, complex, complex.compounds.len() - 1u64) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Selects all descendant elements of `root` matching `selector` in document order (deduplicated).
+pub fn Document.select_from(doc: Document, root: NodeId, selector: str) -> Vec<NodeId> fails { SelectorError } {
+    let sels = SelectorList.parse(selector)?
+    let out: Vec<NodeId> = []
+    let cur = doc.first_child(root)
+    while cur is .Some(cid) {
+        if doc.is_element(cid) && sels.matches(doc, cid) {
+            out.push(cid)
+        }
+        if doc.first_child(cid) is .Some(fc) {
+            cur = .Some(fc)
+        } else {
+            let next: Option<NodeId> = .None
+            let walk = cid
+            while walk != root {
+                if doc.next_sibling(walk) is .Some(ns) {
+                    next = .Some(ns)
+                    break
+                }
+                let .Some(p) = doc.parent(walk) else {
+                    break
+                }
+                walk = p
+            }
+            cur = next
+        }
+    }
+    out
+}
+
+/// Selects all elements in `doc` matching CSS `selector` in document order.
+pub fn Document.select(doc: Document, selector: str) -> Vec<NodeId> fails { SelectorError } {
+    doc.select_from(doc.root(), selector)?
+}
+
+/// Selects the first element in `doc` matching CSS `selector` in document order.
+pub fn Document.select_one(doc: Document, selector: str) -> Option<NodeId> fails { SelectorError } {
+    let sels = SelectorList.parse(selector)?
+    let root = doc.root()
+    let cur = doc.first_child(root)
+    while cur is .Some(cid) {
+        if doc.is_element(cid) && sels.matches(doc, cid) {
+            return .Some(cid)
+        }
+        if doc.first_child(cid) is .Some(fc) {
+            cur = .Some(fc)
+        } else {
+            let next: Option<NodeId> = .None
+            let walk = cid
+            while walk != root {
+                if doc.next_sibling(walk) is .Some(ns) {
+                    next = .Some(ns)
+                    break
+                }
+                let .Some(p) = doc.parent(walk) else {
+                    break
+                }
+                walk = p
+            }
+            cur = next
+        }
+    }
+    .None
+}
+
+/// Returns whether element `node` matches the CSS `selector`.
+pub fn Document.matches(doc: Document, node: NodeId, selector: str) -> bool fails { SelectorError } {
+    let sels = SelectorList.parse(selector)?
+    sels.matches(doc, node)
+}

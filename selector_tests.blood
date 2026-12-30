@@ -1,0 +1,196 @@
+/// Comprehensive CSS Selector Engine tests (`selector.blood`):
+/// type, universal, #id, .class, all 7 attribute operators + i/s flags,
+/// combinators (` `, `>`, `+`, `~`), selector lists, pseudo-classes
+/// (`:first-child`, `:last-child`, `:only-child`, `:nth-child(an+b)`, `:nth-last-child`,
+/// `:first-of-type`, `:last-of-type`, `:only-of-type`, `:empty`, `:root`, `:not`, `:is`, `:where`),
+/// and malformed selector error handling.
+namespace html5
+
+priv fn sample_doc() -> Document {
+    let html = "<!DOCTYPE html><html lang=\"en-US\"><head><title>Demo</title></head><body><div id=\"main\" class=\"container primary\"><header class=\"top\"><h1 id=\"title\">Hello</h1><p class=\"lead\">Intro</p><p class=\"sub\">More</p></header><section class=\"cards\"><div class=\"card featured\" data-role=\"hero item\" data-code=\"AB-12\"><a href=\"https://example.com/1\" title=\"First Link\">One</a><a href=\"http://example.com/2\" title=\"Second\">Two</a></div><div class=\"card\" data-role=\"item\"><a href=\"https://example.org/doc.pdf\">PDF</a><span></span><span class=\"empty-comment\"><!--only comment--></span></div></section><ul id=\"nums\"><li class=\"n\">1</li><li class=\"n\">2</li><li class=\"n hidden\">3</li><li class=\"n\">4</li><li class=\"n\">5</li><li class=\"n\">6</li></ul></div></body></html>"
+    parse(html)
+}
+
+test "selector: type, universal, id, class, and compound selectors" {
+    let doc = sample_doc()
+    assert doc.select("h1")?.len() == 1u64
+    assert doc.select("H1")?.len() == 1u64
+    assert doc.select("#title")?.len() == 1u64
+    assert doc.select(".card")?.len() == 2u64
+    assert doc.select("div.card.featured")?.len() == 1u64
+    assert doc.select("div#main.container.primary")?.len() == 1u64
+    assert doc.select("div#main.missing")?.len() == 0u64
+    assert doc.select("*")?.len() > 15u64
+}
+
+test "selector: all 7 attribute operators and case-insensitive flag" {
+    let doc = sample_doc()
+    // [attr] presence
+    assert doc.select("[data-role]")?.len() == 2u64
+    // [attr=val] exact + case-insensitive i
+    assert doc.select("[data-code=\"AB-12\"]")?.len() == 1u64
+    assert doc.select("[data-code=\"ab-12\"]")?.len() == 0u64
+    assert doc.select("[data-code=\"ab-12\" i]")?.len() == 1u64
+    // [attr~=val] whitespace word list
+    assert doc.select("[data-role~=\"hero\"]")?.len() == 1u64
+    assert doc.select("[data-role~=\"item\"]")?.len() == 2u64
+    assert doc.select("[data-role~=\"her\"]")?.len() == 0u64
+    // [attr|=val] hyphen prefix
+    assert doc.select("html[lang|=\"en\"]")?.len() == 1u64
+    assert doc.select("html[lang|=\"EN\" i]")?.len() == 1u64
+    assert doc.select("html[lang|=\"fr\"]")?.len() == 0u64
+    // [attr^=val] prefix
+    assert doc.select("a[href^='https']")?.len() == 2u64
+    assert doc.select("a[href^=\"\"]")?.len() == 0u64
+    // [attr$=val] suffix
+    assert doc.select("a[href$=\".pdf\"]")?.len() == 1u64
+    assert doc.select("a[href$=\".PDF\" i]")?.len() == 1u64
+    assert doc.select("a[href$=\"\"]")?.len() == 0u64
+    // [attr*=val] substring
+    assert doc.select("a[title*=\"Link\"]")?.len() == 1u64
+    assert doc.select("a[title*=\"link\" i]")?.len() == 1u64
+    assert doc.select("a[title*=\"\"]")?.len() == 0u64
+}
+
+test "selector: descendant, child, adjacent sibling, and general sibling combinators" {
+    let doc = sample_doc()
+    // Descendant
+    assert doc.select("section a")?.len() == 3u64
+    // Child
+    assert doc.select("section > a")?.len() == 0u64
+    assert doc.select("div.card > a")?.len() == 3u64
+    assert doc.select("div.card > a[href^='https']:first-child")?.len() == 2u64
+    // Adjacent sibling
+    let adj = doc.select("h1 + p")?
+    assert adj.len() == 1u64
+    assert doc.text_content(adj[0u64]) == "Intro"
+    // General sibling
+    let gen = doc.select("h1 ~ p")?
+    assert gen.len() == 2u64
+    assert doc.text_content(gen[0u64]) == "Intro"
+    assert doc.text_content(gen[1u64]) == "More"
+    // Chained combinators
+    let chained = doc.select("#main > header > h1 + p + p.sub")?
+    assert chained.len() == 1u64
+    assert doc.text_content(chained[0u64]) == "More"
+}
+
+test "selector: selector lists deduplicate in document order" {
+    let doc = sample_doc()
+    let hits = doc.select("a, a[href^='https'], .featured > a")?
+    assert hits.len() == 3u64
+    assert doc.text_content(hits[0u64]) == "One"
+    assert doc.text_content(hits[1u64]) == "Two"
+    assert doc.text_content(hits[2u64]) == "PDF"
+}
+
+test "selector: structural and functional pseudo-classes" {
+    let doc = sample_doc()
+    // :root
+    let roots = doc.select(":root")?
+    assert roots.len() == 1u64
+    assert doc.tag_name(roots[0u64]) == .Some("html")
+
+    // :first-child, :last-child, :only-child
+    let first_li = doc.select_one("#nums > li:first-child")?
+    assert first_li.is_some()
+    assert doc.text_content(first_li ?? doc.root()) == "1"
+
+    let last_li = doc.select_one("#nums > li:last-child")?
+    assert last_li.is_some()
+    assert doc.text_content(last_li ?? doc.root()) == "6"
+
+    assert doc.select("head > title:only-child")?.len() == 1u64
+    assert doc.select("#nums > li:only-child")?.len() == 0u64
+
+    // :nth-child(odd / even / N / an+b / -n+b)
+    let odds = doc.select("#nums > li:nth-child(odd)")?
+    assert odds.len() == 3u64
+    assert doc.text_content(odds[0u64]) == "1"
+    assert doc.text_content(odds[1u64]) == "3"
+    assert doc.text_content(odds[2u64]) == "5"
+
+    let evens = doc.select("#nums > li:nth-child(even)")?
+    assert evens.len() == 3u64
+    assert doc.text_content(evens[0u64]) == "2"
+    assert doc.text_content(evens[1u64]) == "4"
+    assert doc.text_content(evens[2u64]) == "6"
+
+    let third = doc.select("#nums > li:nth-child(3)")?
+    assert third.len() == 1u64
+    assert doc.text_content(third[0u64]) == "3"
+
+    let first_three = doc.select("#nums > li:nth-child(-n+3)")?
+    assert first_three.len() == 3u64
+    assert doc.text_content(first_three[2u64]) == "3"
+
+    let step3 = doc.select("#nums > li:nth-child(3n+2)")?
+    assert step3.len() == 2u64
+    assert doc.text_content(step3[0u64]) == "2"
+    assert doc.text_content(step3[1u64]) == "5"
+
+    let second_last = doc.select("#nums > li:nth-last-child(2)")?
+    assert second_last.len() == 1u64
+    assert doc.text_content(second_last[0u64]) == "5"
+
+    // :first-of-type, :last-of-type, :only-of-type
+    let first_p = doc.select("header > p:first-of-type")?
+    assert first_p.len() == 1u64
+    assert doc.text_content(first_p[0u64]) == "Intro"
+    assert doc.select("header > h1:only-of-type")?.len() == 1u64
+
+    // :empty (includes comment-only span!)
+    let empties = doc.select(".card span:empty")?
+    assert empties.len() == 2u64
+
+    // :not(...)
+    let visible_lis = doc.select("#nums > li:not(.hidden)")?
+    assert visible_lis.len() == 5u64
+
+    let not_first_or_last = doc.select("#nums > li:not(:first-child, :last-child)")?
+    assert not_first_or_last.len() == 4u64
+
+    // :is(...) / :where(...)
+    let headings_and_leads = doc.select("header > :is(h1, p.lead)")?
+    assert headings_and_leads.len() == 2u64
+
+    // Document.matches and select_from
+    let .Some(nums) = doc.get_element_by_id("nums") else {
+        assert false
+        return
+    }
+    assert doc.matches(nums, "ul#nums")?
+    assert doc.select_from(nums, "li.hidden")?.len() == 1u64
+}
+
+test "selector: malformed selectors return structured SelectorError" {
+    let e1 = try SelectorList.parse("")
+    assert e1 is .Err(.EmptySelector)
+
+    let e2 = try SelectorList.parse("   ")
+    assert e2 is .Err(.EmptySelector)
+
+    let e3 = try SelectorList.parse("div[href=\"abc")
+    assert e3.is_err()
+
+    let e4 = try SelectorList.parse("div[href]")
+    assert e4.is_ok()
+
+    let e5 = try SelectorList.parse("div[href")
+    assert e5 is .Err(.UnclosedBracket { .. })
+
+    let e6 = try SelectorList.parse("li:nth-child(abc)")
+    assert e6 is .Err(.InvalidNth { .. })
+
+    let e7 = try SelectorList.parse("div:bogus-pseudo")
+    assert e7 is .Err(.UnsupportedPseudo { .. })
+
+    let e8 = try SelectorList.parse("div >")
+    assert e8.is_err()
+
+    let e9 = try SelectorList.parse("a, ")
+    assert e9.is_err()
+
+    let e10 = try SelectorList.parse(":not()")
+    assert e10 is .Err(.EmptySelector)
+}
