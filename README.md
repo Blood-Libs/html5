@@ -1,5 +1,9 @@
 # `html5` — Pure Blood WHATWG HTML5 Parser, Flat-Arena DOM, Serializer & CSS Selector Engine
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/html5@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) implementation of the **WHATWG HTML5** tokenizer, tree builder, fragment
 parser, flat-arena DOM, HTML5 serializer, and embedded CSS Selectors Level 3/4 matcher, inspired
 by [`servo/html5ever`](https://github.com/servo/html5ever).
@@ -134,6 +138,27 @@ blood check
 blood test --engine vm
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`3302835111903275671`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 45-html5 Benchmark Workload (WHATWG HTML5 Parse + Pre-Order DOM Tree Fold)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.908 ms/call | 2.546 ms/call | **Blood 2.81× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2232 KiB | 3384 KiB | -34% |
+| **Native ELF binary** (stripped release) | 349.8 KiB | 1165.4 KiB | -70% |
+| **Release build time** (cold) | 3.2s | 7.3s | 2.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 2.040 ms/call | 3.733 ms/call | **Blood 1.83× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 225.8 KiB / **83.0 KiB** | 575.8 KiB / 187.7 KiB | -56% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 174.1 KiB / **71.4 KiB** | 454.3 KiB / 189.9 KiB | -62% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=44 executed=44 passed=44 failed=0 skipped=0 refused=0` (0.80s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.81× faster natively** (`0.908 ms` vs `2.546 ms`) and **Blood is 1.83× faster in WASM32** (-62% `Oz` gz), with `0 unsafe`, `caps: []`, -70% native ELF, and -34% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
