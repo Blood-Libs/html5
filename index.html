@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>html5 | Blood-Libs Pure Blood Library</title>
+  <meta name="description" content="html5 (v0.1.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WHATWG HTML5 tokenizer, tree builder, DOM arena, serializer, and CSS selector matcher">
+  <link rel="canonical" href="https://blood-libs.github.io/html5/">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Blood-Libs">
+  <meta property="og:title" content="html5 | Blood-Libs Pure Blood Library">
+  <meta property="og:description" content="html5 (v0.1.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WHATWG HTML5 tokenizer, tree builder, DOM arena, serializer, and CSS selector matcher">
+  <meta property="og:url" content="https://blood-libs.github.io/html5/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="html5 | Blood-Libs Pure Blood Library">
+  <meta name="twitter:description" content="html5 (v0.1.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WHATWG HTML5 tokenizer, tree builder, DOM arena, serializer, and CSS selector matcher">
+  <script>(function(){try{var t=localStorage.getItem("blood-libs-theme");if(!t){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+  <link rel="stylesheet" href="./style.css">
+  <script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "html5", "description": "Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WHATWG HTML5 tokenizer, tree builder, DOM arena, serializer, and CSS selector matcher", "version": "v0.1.0", "programmingLanguage": "Blood", "codeRepository": "https://github.com/Blood-Libs/html5", "url": "https://blood-libs.github.io/html5/", "license": "https://opensource.org/licenses/MIT", "keywords": ["blood", "blood-lang", "css-selectors", "dom", "html5", "parser", "wasm32", "whatwg", "zero-unsafe"], "dateModified": "2026-12-31"}</script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div id="live-status" class="sr-only" aria-live="polite"></div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <a class="brand" href="../"><svg class="brand-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#161513"/><path d="M16 5.5 L24.5 17.5 A8.8 8.8 0 1 1 7.5 17.5 Z" fill="#9E1B24"/><path d="M16 5.5 L24.5 17.5 A8.8 8.8 0 0 1 16 26.3 Z" fill="#C9333E"/><path d="M16 11 L20 17.2 A4.2 4.2 0 0 1 16 21.8 Z" fill="#F7F6F3" fill-opacity="0.22"/></svg><span>Blood-Libs</span></a>
+        <span class="crumb-sep" aria-hidden="true">/</span><span class="crumb-current">html5</span>
+      </div>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="#install">Install</a><a href="#benchmarks">Benchmarks</a><a href="#documentation">Docs</a><a href="#api">API</a><a href="#changelog">Changelog</a><a href="https://github.com/Blood-Libs/html5" rel="noopener">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to dark theme">
+          <span class="theme-label">Dark</span>
+        </button>
+        <button type="button" class="icon-btn menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="site-nav" aria-label="Toggle navigation menu">
+          Menu
+        </button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    
+    <section class="masthead">
+      <div class="container">
+        <h1>html5</h1>
+        <p class="masthead-sub">Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WHATWG HTML5 tokenizer, tree builder, DOM arena, serializer, and CSS selector matcher</p>
+        <div class="meta-line"><span>Version <strong class="mono">v0.1.0</strong></span><span>License <strong>MIT</strong></span><span>Purity <strong class="mono">caps: []</strong>, 0 unsafe</span><span>Target <strong class="mono">wasm32-unknown-unknown</strong></span><span>Tests <strong class="tnum">44/44 native passed</strong> (0.80s)</span><span>Upstream <strong>upstream Rust crate</strong></span></div>
+        <div class="cta-row">
+          <a class="btn-primary" href="https://github.com/Blood-Libs/html5" rel="noopener">View source on GitHub</a>
+          <a class="btn-quiet" href="https://github.com/Blood-Libs/html5/releases/tag/v0.1.0" rel="noopener">Release v0.1.0</a>
+          <a class="btn-quiet" href="../benchmarks/">All benchmarks</a>
+        </div>
+      </div>
+    </section>
+
+    <div class="container">
+      <section class="section" id="install">
+        <h2>Install</h2>
+        <p class="section-lead">Requires Blood <span class="mono">v0.0.26</span>. Core library declares <span class="mono">caps: []</span> and uses zero <span class="mono">unsafe</span> blocks.</p>
+        <div class="install-grid">
+          <div class="copy-block">
+            <div class="copy-head">
+              <span class="mono">CLI (blood pkg add)</span>
+              <button type="button" class="copy-btn" data-copy="install-cmd" aria-label="Copy install command">Copy</button>
+            </div>
+            <pre><code id="install-cmd"><span class="tok-kw">blood</span> <span class="tok-kw">pkg</span> <span class="tok-kw">add</span> github:Blood-Libs/html5@v0.1.0</code></pre>
+          </div>
+          <div class="copy-block">
+            <div class="copy-head">
+              <span class="mono">package.blood</span>
+              <button type="button" class="copy-btn" data-copy="pkg-blood-snip" aria-label="Copy package.blood snippet">Copy</button>
+            </div>
+            <pre><code id="pkg-blood-snip"><span class="tok-kw">Package</span> {
+    name: <span class="tok-str">&quot;my_app&quot;</span>
+    src: <span class="tok-str">&quot;.&quot;</span>
+    deps: [<span class="tok-kw">Dep</span> { name: <span class="tok-str">&quot;html5&quot;</span>, caps: [] }]
+    caps: []
+}</code></pre>
+          </div>
+        </div>
+      </section>
+
+      
+        <section class="section" id="benchmarks">
+          <h2>Benchmarks vs Rust 1.101</h2>
+          <p class="section-lead">Measured on AMD Ryzen 9 9950X3D (Ubuntu 24.04, Blood v0.0.26, rustc 1.101.0) with deterministic fixtures and exact FNV-1a parity checksums. Full suite in <a href="../benchmarks/">Blood-Libs Benchmarks</a>.</p>
+          <div class="bench-grid">
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native x86_64 latency</span>
+                <span class="bench-verdict is-blood">Blood 2.81x faster</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:35.7%"></div></div><span class="bar-val">0.908 ms</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">2.546 ms</span></div>
+              <p class="bench-note">43 iters per sample, 15 ABBA rounds, lower is faster.</p>
+            </div>
+            
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">WASM32 freestanding (Node v22 V8)</span>
+                <span class="bench-verdict is-blood">Blood 1.83x faster</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:54.7%"></div></div><span class="bar-val">2.040 ms</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">3.733 ms</span></div>
+              <p class="bench-note">14 iters per sample, 0 host imports, lower is faster.</p>
+            </div>
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native ELF binary size</span>
+                <span class="bench-verdict is-blood">-70% vs Rust</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:30.0%"></div></div><span class="bar-val">349.8 KiB</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">1165.4 KiB</span></div>
+              <p class="bench-note">WASM Oz gzip: <strong>71.4 KiB</strong> vs Rust 189.9 KiB (-62%)</p>
+            </div>
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native peak RSS</span>
+                <span class="bench-verdict is-blood">-34% vs Rust</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:66.0%"></div></div><span class="bar-val">2232 KiB</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">3384 KiB</span></div>
+              <p class="bench-note">Measured with default overflow traps enabled in Blood.</p>
+            </div>
+          </div>
+          
+          <div class="verify-box">
+            <div><span class="verify-label">Fixture size</span><span class="verify-val">143331 bytes</span></div>
+            <div><span class="verify-label">FNV-1a parity checksum</span><span class="verify-val">3302835111903275671</span></div>
+            <div><span class="verify-label">5x liveness scaling</span><span class="verify-val">Blood 5.11x / Rust 5.00x</span></div>
+            <div style="grid-column: 1 / -1;"><span class="verify-label">Fixture SHA-256</span><span class="verify-val">9794df19970b14bf51ff14dd8709071dd768d009de17f1a1035a44555c0bc187</span></div>
+          </div>
+          <div class="caveat-box"><strong>Methodology note</strong><p><strong>Blood is 2.81× faster natively</strong> (<code>0.908 ms</code> vs <code>2.546 ms</code>) and <strong>Blood is 1.83× faster in WASM32</strong> (-62% <code>Oz</code> gz), with <code>0 unsafe</code>, <code>caps: []</code>, -70% native ELF, and -34% Peak RSS.</p></div>
+        </section>
+
+      <section class="section" id="documentation">
+        <h2>Documentation</h2>
+        <div class="prose"><p>Pure Blood (<code>v0.0.26</code>) implementation of the <strong>WHATWG HTML5</strong> tokenizer, tree builder, fragment parser, flat-arena DOM, HTML5 serializer, and embedded CSS Selectors Level 3/4 matcher, inspired by <a href="https://github.com/servo/html5ever" rel="noopener"><code>servo/html5ever</code></a>.</p>
+<ul><li><strong>100% Pure &amp; Portable:</strong> <code>caps: []</code>, <strong>0 <code>unsafe</code></strong>, <strong>0 external dependencies</strong> (standard library only), compatible with native LLVM builds, the Blood BIR VM, and freestanding <code>wasm32-unknown-unknown</code>.</li><li><strong>Performance-First Architecture:</strong></li><li><strong>Flat-Arena DOM:</strong> <code>Document { nodes: Vec&lt;Node&gt;, attrs: Vec&lt;Attr&gt; }</code> indexed by 4-byte <code>Copy</code> <code>NodeId(u32)</code> handles with intrusive sibling/parent links, zero pointer chasing, zero refcounting, contiguous attribute slicing, and <code>O(1)</code> amortized text-node coalescing.</li><li><strong>SIMD Fast-Scan Tokenizer:</strong> uses <code>std.bytes.find_byte</code>, <code>find_byte2</code>, and <code>find_byte3</code> to bulk-copy clean text runs, skip <code>\r\n</code> preprocessing when no <code>\r</code> exists, and fast-slice already-lowercase tag/attribute names without intermediate builders.</li><li><strong>Complete 2,231-Entry Entity Table:</strong> all official WHATWG HTML5 named character references packed into ~35 KB of static read-only byte tables with first-letter bucketing and zero-allocation prefix-narrowing binary search.</li><li><strong>Anti-DoS Hardened:</strong> bounded nesting stack (<code>max_depth = 512</code>), configurable node budget (<code>max_nodes</code>), iterative stack-safe traversal/serialization, and <code>std.Tape</code> fuzz-verified for zero traps on arbitrary bytes.</li></ul>
+<h2 id="doc-installation">Installation<a class="heading-anchor" href="#doc-installation" aria-label="Link to section">#</a></h2>
+<div class="copy-block"><div class="copy-head"><span class="mono">sh</span><button type="button" class="copy-btn" data-copy="doc-code-1" aria-label="Copy sh snippet">Copy</button></div><pre><code id="doc-code-1"><span class="tok-kw">blood</span> <span class="tok-kw">pkg</span> <span class="tok-kw">add</span> github:Blood-Libs/html5@v0.1.0</code></pre></div>
+<h2 id="doc-quick-start">Quick Start<a class="heading-anchor" href="#doc-quick-start" aria-label="Link to section">#</a></h2>
+<h3 id="doc-parsing-dom-navigation-css-selectors">Parsing, DOM Navigation &amp; CSS Selectors<a class="heading-anchor" href="#doc-parsing-dom-navigation-css-selectors" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-2" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-2"><span class="tok-kw">let</span> doc = html5.parse(<span class="tok-str">&quot;&quot;</span><span class="tok-str">&quot;
+&lt;!DOCTYPE html&gt;
+&lt;html lang=&quot;</span>en<span class="tok-str">&quot;&gt;
+  &lt;head&gt;&lt;title&gt;Blood &amp;amp; HTML5&lt;/title&gt;&lt;/head&gt;
+  &lt;body&gt;
+    &lt;div class=&quot;</span>card featured<span class="tok-str">&quot;&gt;
+      &lt;a href=&quot;</span>https:<span class="tok-com">//example.com/1&quot;&gt;First&lt;/a&gt;</span>
+      &lt;a href=<span class="tok-str">&quot;http://example.com/2&quot;</span>&gt;Second&lt;/a&gt;
+    &lt;/div&gt;
+  &lt;/body&gt;
+&lt;/html&gt;
+<span class="tok-str">&quot;&quot;</span><span class="tok-str">&quot;)
+
+assert doc.quirks_mode == .NoQuirks
+assert doc.title() == .Some(&quot;</span>Blood &amp; HTML5<span class="tok-str">&quot;)
+
+let links = doc.select(&quot;</span>div.card &gt; a[href^=&#x27;https&#x27;]:first-child&quot;)?
+<span class="tok-kw">assert</span> links.len() == <span class="tok-num">1u64</span>
+<span class="tok-kw">assert</span> doc.text_content(links[<span class="tok-num">0u64</span>]) == <span class="tok-str">&quot;First&quot;</span>
+<span class="tok-kw">assert</span> doc.get_attr(links[<span class="tok-num">0u64</span>], <span class="tok-str">&quot;href&quot;</span>) == .Some(<span class="tok-str">&quot;https://example.com/1&quot;</span>)</code></pre></div>
+<h3 id="doc-malformed-html-recovery-adoption-agency-foster-parenting">Malformed HTML Recovery (Adoption Agency &amp; Foster Parenting)<a class="heading-anchor" href="#doc-malformed-html-recovery-adoption-agency-foster-parenting" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-3" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-3"><span class="tok-com">// Misnested formatting tags reconstructed via WHATWG Adoption Agency Algorithm:</span>
+<span class="tok-kw">let</span> d1 = html5.parse(<span class="tok-str">&quot;&lt;!DOCTYPE html&gt;&lt;b&gt;1&lt;i&gt;2&lt;/b&gt;3&lt;/i&gt;&quot;</span>)
+<span class="tok-kw">assert</span> d1.inner_html(d1.body() ?? d1.root()) == <span class="tok-str">&quot;&lt;b&gt;1&lt;i&gt;2&lt;/i&gt;&lt;/b&gt;&lt;i&gt;3&lt;/i&gt;&quot;</span>
+
+<span class="tok-com">// Non-table content inside &lt;table&gt; foster-parented before the table:</span>
+<span class="tok-kw">let</span> d2 = html5.parse(<span class="tok-str">&quot;&lt;!DOCTYPE html&gt;&lt;table&gt;&lt;b&gt;hi&lt;/b&gt;&lt;tr&gt;&lt;td&gt;cell&lt;/table&gt;&quot;</span>)
+<span class="tok-kw">assert</span> d2.inner_html(d2.body() ?? d2.root()) == <span class="tok-str">&quot;&lt;b&gt;hi&lt;/b&gt;&lt;table&gt;&lt;tbody&gt;&lt;tr&gt;&lt;td&gt;cell&lt;/td&gt;&lt;/tr&gt;&lt;/tbody&gt;&lt;/table&gt;&quot;</span></code></pre></div>
+<h3 id="doc-fragment-parsing-serialization">Fragment Parsing &amp; Serialization<a class="heading-anchor" href="#doc-fragment-parsing-serialization" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-4" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-4"><span class="tok-kw">let</span> frag = html5.parse_fragment(<span class="tok-str">&quot;&lt;td&gt;A&lt;td&gt;B&quot;</span>, <span class="tok-str">&quot;tr&quot;</span>)
+<span class="tok-kw">assert</span> frag.to_html() == <span class="tok-str">&quot;&lt;td&gt;A&lt;/td&gt;&lt;td&gt;B&lt;/td&gt;&quot;</span>
+
+<span class="tok-kw">let</span> svg = html5.parse_fragment(<span class="tok-str">&quot;&lt;lineargradient/&gt;&lt;rect width=&#x27;10&#x27;/&gt;&quot;</span>, <span class="tok-str">&quot;svg&quot;</span>)
+<span class="tok-kw">assert</span> svg.to_html() == <span class="tok-str">&quot;&lt;linearGradient&gt;&lt;/linearGradient&gt;&lt;rect width=\&quot;10\&quot;&gt;&lt;/rect&gt;&quot;</span></code></pre></div>
+<h3 id="doc-standalone-tokenizer-entity-decoder">Standalone Tokenizer &amp; Entity Decoder<a class="heading-anchor" href="#doc-standalone-tokenizer-entity-decoder" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-5" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-5"><span class="tok-kw">let</span> tokens = html5.tokenize(<span class="tok-str">&quot;&lt;DIV class=&#x27;a&#x27;&gt;x &amp;amp; &amp;copy;&lt;/DIV&gt;&quot;</span>)
+<span class="tok-kw">let</span> decoded = html5.decode_entities(<span class="tok-str">&quot;5 &amp;lt; 10 &amp;mdash; &amp;#x1F600; &amp;#128;&quot;</span>)
+<span class="tok-com">// &quot;5 &lt; 10 — 😀 €&quot;</span></code></pre></div>
+<h3 id="doc-untrusted-bytes-custom-limits">Untrusted Bytes &amp; Custom Limits<a class="heading-anchor" href="#doc-untrusted-bytes-custom-limits" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-6" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-6"><span class="tok-kw">let</span> doc = html5.parse_bytes_with_options(raw_bytes, html5.ParseOptions {
+    max_depth: <span class="tok-num">256u64</span>
+    max_nodes: <span class="tok-num">50000u64</span>
+    collect_errors: <span class="tok-kw">true</span>
+})</code></pre></div>
+<h2 id="doc-public-api-overview">Public API Overview<a class="heading-anchor" href="#doc-public-api-overview" aria-label="Link to section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Module</th><th>Key Public Types &amp; Functions</th></tr></thead><tbody><tr><td><code>dom.blood</code></td><td><code>Document</code>, <code>Node</code>, <code>NodeId</code>, <code>NodeData</code>, <code>Attr</code>, <code>Namespace</code>, <code>QuirksMode</code>, <code>ParseOptions</code>; <code>Document.root</code>, <code>node</code>, <code>tag_name</code>, <code>namespace</code>, <code>attrs_of</code>, <code>get_attr</code>, <code>has_attr</code>, <code>has_class</code>, <code>parent</code>, <code>first_child</code>, <code>last_child</code>, <code>prev_sibling</code>, <code>next_sibling</code>, <code>children</code>, <code>element_children</code>, <code>descendants</code>, <code>text_content</code>, <code>get_element_by_id</code>, <code>get_elements_by_tag_name</code>, <code>get_elements_by_class_name</code>, <code>html_element</code>, <code>head</code>, <code>body</code>, <code>title</code></td></tr><tr><td><code>tree_builder.blood</code></td><td><code>parse</code>, <code>parse_with_options</code>, <code>parse_bytes</code>, <code>parse_bytes_with_options</code>, <code>parse_fragment</code>, <code>parse_fragment_with_options</code></td></tr><tr><td><code>tokenizer.blood</code></td><td><code>Tokenizer</code>, <code>TokenizerState</code>, <code>Token</code>, <code>TagToken</code>, <code>DoctypeToken</code>, <code>tokenize</code></td></tr><tr><td><code>entities.blood</code></td><td><code>EntityMatch</code>, <code>NAMED_ENTITY_COUNT</code> (<code>2231</code>), <code>decode_entities</code>, <code>decode_char_ref</code>, <code>match_named_entity</code>, <code>decode_numeric_codepoint</code></td></tr><tr><td><code>serialize.blood</code></td><td><code>to_html</code>, <code>outer_html</code>, <code>inner_html</code>, <code>write_html</code>, <code>Document.to_html</code>, <code>Document.outer_html</code>, <code>Document.inner_html</code></td></tr><tr><td><code>selector.blood</code></td><td><code>SelectorList</code>, <code>ComplexSelector</code>, <code>CompoundSelector</code>, <code>AttrSelector</code>, <code>AttrOp</code>, <code>Combinator</code>, <code>PseudoClass</code>, <code>SelectorError</code>; <code>SelectorList.parse</code>, <code>SelectorList.matches</code>, <code>Document.select</code>, <code>Document.select_one</code>, <code>Document.select_from</code>, <code>Document.matches</code></td></tr></tbody></table></div>
+<h2 id="doc-parity-coverage-vs-whatwg-html5-servohtml5ever">Parity &amp; Coverage vs WHATWG HTML5 / <code>servo/html5ever</code><a class="heading-anchor" href="#doc-parity-coverage-vs-whatwg-html5-servohtml5ever" aria-label="Link to section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Subsystem</th><th>Coverage</th><th>Notes</th></tr></thead><tbody><tr><td>Named Character References</td><td><strong>2,231 / 2,231 (100%)</strong></td><td>All single &amp; double codepoint entries, legacy semicolon-less entities, attribute <code>=</code>/alnum suppression</td></tr><tr><td>Numeric Character References</td><td><strong>100%</strong></td><td>Decimal, hex, Windows-1252 C1 (<code>0x80..=0x9F</code>), NUL/surrogate/overflow -&gt; U+FFFD</td></tr><tr><td>Tokenizer States (§13.2.5)</td><td><strong>Full Core</strong></td><td><code>Data</code>, <code>RCDATA</code>, <code>RAWTEXT</code>, <code>ScriptData</code> (+ escaped &amp; double-escaped), <code>PLAINTEXT</code>, tags, attrs, comments (`</td></tr></tbody></table></div>
+<h2 id="doc-benchmarks-blood-v0026-pkg-v010-vs-rust-1101">Benchmarks (Blood <code>v0.0.26</code> / pkg <code>v0.1.0</code> vs Rust <code>1.101</code>)<a class="heading-anchor" href="#doc-benchmarks-blood-v0026-pkg-v010-vs-rust-1101" aria-label="Link to section">#</a></h2>
+<p>Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/<code>wasm-ld</code> 18.1.3, <code>rustc 1.101.0</code>, Node.js v22.24.0 V8, <code>wasm-opt</code> 108, <code>gzip -9 -n</code>) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (<code>3302835111903275671</code>), ABBA interleaving, and <code>5×</code> liveness gates. Full harness and all 100 libraries: <a href="../benchmarks/"><code>Blood-Libs/benchmarks</code></a>.</p>
+<p><strong>Workload:</strong> 45-html5 Benchmark Workload (WHATWG HTML5 Parse + Pre-Order DOM Tree Fold)</p>
+<div class="table-wrap"><table><thead><tr><th>Metric</th><th class="num">Blood <code>v0.0.26</code> (<code>0 unsafe</code>)</th><th class="num">Rust <code>1.101</code> (<code>lto=fat</code>)</th><th>Comparison</th></tr></thead><tbody><tr><td><strong>Native x86_64 speed</strong> (median, 15 ABBA)</td><td class="num">0.908 ms/call</td><td class="num">2.546 ms/call</td><td><strong>Blood 2.81× faster</strong></td></tr><tr><td><strong>Native Peak RSS</strong> (<code>/usr/bin/time -v</code>)</td><td class="num">2232 KiB</td><td class="num">3384 KiB</td><td>-34%</td></tr><tr><td><strong>Native ELF binary</strong> (stripped release)</td><td class="num">349.8 KiB</td><td class="num">1165.4 KiB</td><td>-70%</td></tr><tr><td><strong>Release build time</strong> (cold)</td><td class="num">3.2s</td><td class="num">7.3s</td><td>2.3× faster Blood build</td></tr><tr><td><strong>WASM32 speed</strong> (Node V8, 0 host imports)</td><td class="num">2.040 ms/call</td><td class="num">3.733 ms/call</td><td><strong>Blood 1.83× faster</strong></td></tr><tr><td><strong>WASM32 <code>speed</code> size</strong> (raw / <code>gzip -9 -n</code>)</td><td class="num">225.8 KiB / <strong>83.0 KiB</strong></td><td class="num">575.8 KiB / 187.7 KiB</td><td>-56% gzip</td></tr><tr><td><strong>WASM32 <code>size + wasm-opt -Oz</code></strong> (raw / gz)</td><td class="num">174.1 KiB / <strong>71.4 KiB</strong></td><td class="num">454.3 KiB / 189.9 KiB</td><td>-62% gzip</td></tr><tr><td><strong>Native LLVM test suite</strong> (<code>--engine native</code>)</td><td class="num"><code>ok listed=0 picked=44 executed=44 passed=44 failed=0 skipped=0 refused=0</code> (0.80s)</td><td class="num">—</td><td>0 failed, 0 refused</td></tr></tbody></table></div>
+<blockquote><p><strong>Honest note:</strong> <strong>Blood is 2.81× faster natively</strong> (<code>0.908 ms</code> vs <code>2.546 ms</code>) and <strong>Blood is 1.83× faster in WASM32</strong> (-62% <code>Oz</code> gz), with <code>0 unsafe</code>, <code>caps: []</code>, -70% native ELF, and -34% Peak RSS.</p></blockquote>
+<h2 id="doc-license-credits">License &amp; Credits<a class="heading-anchor" href="#doc-license-credits" aria-label="Link to section">#</a></h2>
+<p>Licensed under the <a href="https://github.com/Blood-Libs/html5/blob/main/LICENSE" rel="noopener">MIT License</a>. See <a href="https://github.com/Blood-Libs/html5/blob/main/NOTICE.md" rel="noopener">NOTICE.md</a> for upstream attribution to <code>servo/html5ever</code> (<code>1d731576b0b72ebdfc7a9a29cbf0562a24673e60</code>, <code>MIT OR Apache-2.0</code>).</p></div>
+      </section>
+
+      
+    <section class="section" id="api">
+      <h2>API &amp; Modules</h2>
+      <p class="section-lead">13 Blood files, 8,598 LOC, 15 public functions, and 23 public types/constants extracted directly from <span class="mono">main</span>.</p>
+      
+      <div class="toolbar">
+        <div class="field field-search">
+          <label for="mod-search">Filter modules and symbols</label>
+          <input id="mod-search" class="input" type="search" placeholder="Search file path, pub fn, struct, enum..." autocomplete="off">
+        </div>
+      </div>
+      <div class="results-bar">
+        <span id="mod-count">Showing 12 of 12 files</span>
+      </div>
+      <div class="module-list" id="mod-list">
+        <details class="module-row" data-search="dom.blood  pub struct nodeid pub enum namespace pub enum quirksmode pub struct attr pub enum nodedata pub struct node pub struct parseoptions pub struct document"><summary><span class="mod-file">dom.blood</span><span class="mod-meta mod-hide-sm">1008 LOC</span><span class="mod-meta mod-hide-sm">8 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> NodeId</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> Namespace</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> QuirksMode</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> Attr</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> NodeData</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> Node</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> ParseOptions</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> Document</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/html5/blob/main/dom.blood" rel="noopener">View dom.blood on GitHub</a></p></div></details><details class="module-row" data-search="entities.blood pub fn decode_numeric_codepoint(num: u32, overflow: bool) -&gt; (u32, bool) pub fn match_named_entity(bytes: [u8], pos: u64, in_attribute: bool) -&gt; option&lt;entitymatch&gt; pub fn decode_char_ref(bytes: [u8], amp_pos: u64, in_attribute: bool) -&gt; option&lt;entitymatch&gt; pub fn decode_entities(input: str) -&gt; str pub struct entitymatch pub const named_entity_count"><summary><span class="mod-file">entities.blood</span><span class="mod-meta mod-hide-sm">300 LOC</span><span class="mod-meta mod-hide-sm">2 types</span><span class="mod-meta">4 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> EntityMatch</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> NAMED_ENTITY_COUNT</li></ul><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> decode_numeric_codepoint(num: <span class="tok-type">u32</span>, overflow: <span class="tok-type">bool</span>) -&gt; (<span class="tok-type">u32</span>, <span class="tok-type">bool</span>)</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> match_named_entity(bytes: [<span class="tok-type">u8</span>], pos: <span class="tok-type">u64</span>, in_attribute: <span class="tok-type">bool</span>) -&gt; <span class="tok-type">Option</span>&lt;EntityMatch&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> decode_char_ref(bytes: [<span class="tok-type">u8</span>], amp_pos: <span class="tok-type">u64</span>, in_attribute: <span class="tok-type">bool</span>) -&gt; <span class="tok-type">Option</span>&lt;EntityMatch&gt;</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> decode_entities(input: <span class="tok-type">str</span>) -&gt; <span class="tok-type">str</span></li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/html5/blob/main/entities.blood" rel="noopener">View entities.blood on GitHub</a></p></div></details><details class="module-row" data-search="selector.blood  pub enum selectorerror pub enum attrop pub struct attrselector pub enum combinator pub enum pseudoclass pub struct compoundselector pub struct complexselector pub struct selectorlist"><summary><span class="mod-file">selector.blood</span><span class="mod-meta mod-hide-sm">1090 LOC</span><span class="mod-meta mod-hide-sm">8 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> SelectorError</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> AttrOp</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> AttrSelector</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> Combinator</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> PseudoClass</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> CompoundSelector</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> ComplexSelector</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> SelectorList</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/html5/blob/main/selector.blood" rel="noopener">View selector.blood on GitHub</a></p></div></details><details class="module-row" data-search="serialize.blood pub fn write_html(doc: document, id: nodeid, include_self: bool, mut out: std.text.builder) pub fn to_html(doc: document) -&gt; str pub fn outer_html(doc: document, id: nodeid) -&gt; str pub fn inner_html(doc: document, id: nodeid) -&gt; str "><summary><span class="mod-file">serialize.blood</span><span class="mod-meta mod-hide-sm">236 LOC</span><span class="mod-meta mod-hide-sm">0 types</span><span class="mod-meta">4 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> write_html(doc: Document, id: NodeId, include_self: <span class="tok-type">bool</span>, <span class="tok-kw">mut</span> out: std.text.Builder)</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> to_html(doc: Document) -&gt; <span class="tok-type">str</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> outer_html(doc: Document, id: NodeId) -&gt; <span class="tok-type">str</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> inner_html(doc: Document, id: NodeId) -&gt; <span class="tok-type">str</span></li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/html5/blob/main/serialize.blood" rel="noopener">View serialize.blood on GitHub</a></p></div></details><details class="module-row" data-search="tables.blood  "><summary><span class="mod-file">tables.blood</span><span class="mod-meta mod-hide-sm">402 LOC</span><span class="mod-meta mod-hide-sm">0 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Internal or re-export module. Inspect full source on GitHub.</p><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/html5/blob/main/tables.blood" rel="noopener">View tables.blood on GitHub</a></p></div></details><details class="module-row" data-search="tokenizer.blood pub fn tokenize(html: str) -&gt; vec&lt;token&gt; pub enum tokenizerstate pub struct doctypetoken pub struct tagtoken pub enum token pub struct tokenizer"><summary><span class="mod-file">tokenizer.blood</span><span class="mod-meta mod-hide-sm">1421 LOC</span><span class="mod-meta mod-hide-sm">5 types</span><span class="mod-meta">1 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> TokenizerState</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> DoctypeToken</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> TagToken</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> Token</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> Tokenizer</li></ul><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> tokenize(html: <span class="tok-type">str</span>) -&gt; <span class="tok-type">Vec</span>&lt;Token&gt;</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/html5/blob/main/tokenizer.blood" rel="noopener">View tokenizer.blood on GitHub</a></p></div></details><details class="module-row" data-search="tree_builder.blood pub fn parse(html: str) -&gt; document pub fn parse_with_options(html: str, opts: parseoptions) -&gt; document pub fn parse_bytes(bytes: [u8]) -&gt; document pub fn parse_bytes_with_options(bytes: [u8], opts: parseoptions) -&gt; document pub fn parse_fragment(html: str, context_tag: str) -&gt; document pub fn parse_fragment_with_options( html: str, context_tag: str, context_ns: namespace, opts: parseoptions ) -&gt; document "><summary><span class="mod-file">tree_builder.blood</span><span class="mod-meta mod-hide-sm">3027 LOC</span><span class="mod-meta mod-hide-sm">0 types</span><span class="mod-meta">6 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse(html: <span class="tok-type">str</span>) -&gt; Document</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse_with_options(html: <span class="tok-type">str</span>, opts: ParseOptions) -&gt; Document</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse_bytes(bytes: [<span class="tok-type">u8</span>]) -&gt; Document</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse_bytes_with_options(bytes: [<span class="tok-type">u8</span>], opts: ParseOptions) -&gt; Document</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse_fragment(html: <span class="tok-type">str</span>, context_tag: <span class="tok-type">str</span>) -&gt; Document</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse_fragment_with_options( html: <span class="tok-type">str</span>, context_tag: <span class="tok-type">str</span>, context_ns: Namespace, opts: ParseOptions ) -&gt; Document</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/html5/blob/main/tree_builder.blood" rel="noopener">View tree_builder.blood on GitHub</a></p></div></details><details class="module-row" data-search="entities_tests.blood test suite"><summary><span class="mod-file">entities_tests.blood</span><span class="mod-meta mod-hide-sm">122 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/html5/blob/main/entities_tests.blood" rel="noopener">View entities_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="property_tests.blood test suite"><summary><span class="mod-file">property_tests.blood</span><span class="mod-meta mod-hide-sm">203 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/html5/blob/main/property_tests.blood" rel="noopener">View property_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="selector_tests.blood test suite"><summary><span class="mod-file">selector_tests.blood</span><span class="mod-meta mod-hide-sm">196 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/html5/blob/main/selector_tests.blood" rel="noopener">View selector_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="tokenizer_tests.blood test suite"><summary><span class="mod-file">tokenizer_tests.blood</span><span class="mod-meta mod-hide-sm">218 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/html5/blob/main/tokenizer_tests.blood" rel="noopener">View tokenizer_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="tree_builder_tests.blood test suite"><summary><span class="mod-file">tree_builder_tests.blood</span><span class="mod-meta mod-hide-sm">375 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/html5/blob/main/tree_builder_tests.blood" rel="noopener">View tree_builder_tests.blood on GitHub</a></p></div></details>
+      </div>
+    </section>
+
+      
+        <section class="section" id="changelog">
+          <h2>Changelog</h2>
+          <div class="prose"><p>All notable changes to <code>html5</code> (Blood) are documented in this file.</p>
+<h2 id="chg-010---2026-12-30">[0.1.0] - 2026-12-30<a class="heading-anchor" href="#chg-010---2026-12-30" aria-label="Link to section">#</a></h2>
+<h3 id="chg-added">Added<a class="heading-anchor" href="#chg-added" aria-label="Link to section">#</a></h3>
+<ul><li><strong>Pure Blood <code>v0.0.26</code> WHATWG HTML5 implementation</strong> (<code>caps: []</code>, <code>0 unsafe</code>, zero external dependencies, freestanding <code>wasm32-unknown-unknown</code> compatible).</li><li><strong>Character Reference Engine (<code>entities.blood</code>):</strong></li><li>Complete 2,231-entry official WHATWG HTML5 named character reference table packed into flat read-only byte tables (~35 KB) with first-letter buckets and zero-allocation prefix-narrowing binary search.</li><li>All 93 two-codepoint entities, all 106 legacy semicolon-less entities, longest-match backtracking (<code>&amp;notit;</code> vs <code>&amp;notin;</code>), and WHATWG §13.2.5.73 attribute <code>=</code>/alphanumeric suppression.</li><li>Decimal (<code>&amp;#...;</code>) and hexadecimal (<code>&amp;#x...;</code>, <code>&amp;#X...;</code>) numeric character references with the full Windows-1252 C1 replacement table (<code>0x80..=0x9F</code>) and U+FFFD replacement for NUL, surrogates, and out-of-range values.</li><li><strong>Fast-Scan WHATWG HTML5 Tokenizer (<code>tokenizer.blood</code>):</strong></li><li>Pull-based tokenizer covering <code>Data</code>, <code>RCDATA</code> (<code>&lt;title&gt;</code>, <code>&lt;textarea&gt;</code>), <code>RAWTEXT</code> (<code>&lt;style&gt;</code>, <code>&lt;xmp&gt;</code>, <code>&lt;iframe&gt;</code>, <code>&lt;noembed&gt;</code>, <code>&lt;noframes&gt;</code>, <code>&lt;noscript&gt;</code>), <code>ScriptData</code> (normal, escaped, and double-escaped `<code> states), </code>PLAINTEXT<code>, tags, attributes (double-quoted, single-quoted, unquoted, boolean, duplicate suppression), comments (</code><code>, </code>--!&gt;<code>), bogus comments, </code>DOCTYPE<code> (</code>PUBLIC<code>/</code>SYSTEM<code>, </code>force_quirks<code>), and foreign </code>&lt;![CDATA[...]]&gt;`.</li><li>SIMD-accelerated scanning (<code>std.bytes.find_byte</code>, <code>find_byte2</code>, <code>find_byte3</code>) with zero-builder fast-slice paths for plain text, CRLF-free inputs, and already-lowercase tag/attribute names.</li><li><strong>Flat-Arena DOM (<code>dom.blood</code>):</strong></li><li>Compact 4-byte <code>NodeId</code> (<code>Copy</code>) handles indexing into <code>Document { nodes: Vec&lt;Node&gt;, attrs: Vec&lt;Attr&gt; }</code> with intrusive <code>parent</code>/<code>first_child</code>/<code>last_child</code>/<code>prev_sibling</code>/<code>next_sibling</code> links and zero-copy <code>O(1)</code> amortized text-node coalescing.</li><li>Ergonomic iterative (stack-safe) navigation and query API: <code>tag_name</code>, <code>namespace</code>, <code>attrs_of</code>, <code>get_attr</code>, <code>has_attr</code>, <code>has_class</code>, <code>children</code>, <code>element_children</code>, <code>descendants</code>, <code>text_content</code>, <code>get_element_by_id</code>, <code>get_elements_by_tag_name</code>, <code>get_elements_by_class_name</code>, <code>html_element</code>, <code>head</code>, <code>body</code>, <code>title</code>.</li><li><strong>WHATWG HTML5 Tree Builder (<code>tree_builder.blood</code>, <code>tables.blood</code>):</strong></li><li>All core WHATWG insertion modes (<code>Initial</code>, <code>BeforeHtml</code>, <code>BeforeHead</code>, <code>InHead</code>, <code>InHeadNoscript</code>, <code>AfterHead</code>, <code>InBody</code>, <code>Text</code>, <code>InTable</code>, <code>InTableText</code>, <code>InCaption</code>, <code>InColumnGroup</code>, <code>InTableBody</code>, <code>InRow</code>, <code>InCell</code>, <code>InSelect</code>, <code>InSelectInTable</code>, <code>InTemplate</code>, <code>AfterBody</code>, <code>InFrameset</code>, <code>AfterFrameset</code>, <code>AfterAfterBody</code>, <code>AfterAfterFrameset</code>).</li><li>Full DOCTYPE quirks-mode detection (<code>NoQuirks</code>, <code>LimitedQuirks</code>, <code>Quirks</code>), implied end tags, void elements, leading newline stripping (<code>&lt;pre&gt;</code>, <code>&lt;listing&gt;</code>, <code>&lt;textarea&gt;</code>), Noah&#x27;s Ark formatting limit, full Adoption Agency Algorithm, table foster parenting, SVG/MathML foreign content with tag/attribute case adjustments, and HTML fragment parsing (<code>parse_fragment</code>).</li><li>Built-in anti-DoS protections (<code>max_depth = 512</code>, configurable <code>max_nodes</code>).</li><li><strong>WHATWG §13.3 HTML5 Serializer (<code>serialize.blood</code>):</strong></li><li><code>to_html</code>, <code>outer_html</code>, <code>inner_html</code>, and <code>write_html</code> using SIMD escaping for text and attributes, unescaped raw-text parents, void-element handling, and iterative stack-safe traversal.</li><li><strong>Embedded CSS Selector Engine (<code>selector.blood</code>):</strong></li><li><code>SelectorList.parse</code>, <code>doc.select</code>, <code>doc.select_one</code>, <code>doc.select_from</code>, and <code>doc.matches</code> with right-to-left matching for type, <code>*</code>, <code>#id</code>, <code>.class</code>, all 7 attribute operators (<code>[a]</code>, <code>=</code>, <code>~=</code>, <code>|=</code>, <code>^=</code>, <code>$=</code>, <code>*=</code>, with <code>i</code>/<code>s</code> flags), combinators (<code> </code>, <code>&gt;</code>, <code>+</code>, <code>~</code>), selector lists (<code>,</code>), and structural/functional pseudo-classes (<code>:first-child</code>, <code>:last-child</code>, <code>:only-child</code>, <code>:nth-child(an+b)</code>, <code>:nth-last-child(an+b)</code>, <code>:first-of-type</code>, <code>:last-of-type</code>, <code>:only-of-type</code>, <code>:empty</code>, <code>:root</code>, <code>:not(...)</code>, <code>:is(...)</code>, <code>:where(...)</code>).</li><li><strong>Test Suite:</strong> 44 unit, conformance, regression, and <code>std.Tape</code> property/fuzz tests passing 100% on the Blood BIR VM with <code>0</code> lint findings.</li></ul></div>
+        </section>
+
+      <section class="section" id="related">
+        <h2>Related Packages</h2>
+        <p class="section-lead">Category: Parsers &amp; Compilers. Topics: blood, blood-lang, css-selectors, dom, html5, parser, wasm32, whatwg, zero-unsafe.</p>
+        <div class="related-grid"><a class="pkg-card" href="../asciidoc/"><div class="pkg-card-top"><span class="pkg-name">asciidoc</span><span class="pkg-ver">v0.1.0</span></div><p class="pkg-desc">AsciiDoc markup language parser, AST, document attributes, admonitions, tables, callouts, and HTML5/DocBook5/JSON exporters</p></a><a class="pkg-card" href="../oxc-parser/"><div class="pkg-card-top"><span class="pkg-name">oxc-parser</span><span class="pkg-ver">v0.2.1</span></div><p class="pkg-desc">JS (ES2024), TypeScript, and JSX/TSX lexer, arena AST parser, ESTree JSON &amp; printer</p></a><a class="pkg-card" href="../promql/"><div class="pkg-card-top"><span class="pkg-name">promql</span><span class="pkg-ver">v0.1.0</span></div><p class="pkg-desc">Prometheus PromQL 2.x/3.x parser, typed AST, 92-function validator, prettifier, and in-memory instant evaluator</p></a><a class="pkg-card" href="../biblatex/"><div class="pkg-card-top"><span class="pkg-name">biblatex</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">BibTeX and BibLaTeX parser, macro expander, LaTeX-to-Unicode accent decoder, author parser, and formatter</p></a><a class="pkg-card" href="../dockerfile/"><div class="pkg-card-top"><span class="pkg-name">dockerfile</span><span class="pkg-ver">v0.1.0</span></div><p class="pkg-desc">Dockerfile/Containerfile parser, AST, heredocs, parser directives, multi-stage build graph, ARG expansion, and linter</p></a><a class="pkg-card" href="../orgize/"><div class="pkg-card-top"><span class="pkg-name">orgize</span><span class="pkg-ver">v0.1.0</span></div><p class="pkg-desc">Emacs Org-mode AST parser (headlines, TODO/tags, timestamps, drawers, tables, babel blocks) with HTML and JSON exporters</p></a></div>
+        <nav class="pager" aria-label="Adjacent packages"><a href="../spdx/"><span class="pager-dir">Previous package</span><span class="pager-name">spdx</span></a><a class="next" href="../geohash-olc/"><span class="pager-dir">Next package</span><span class="pager-name">geohash-olc</span></a></nav>
+      </section>
+    </div>
+    
+  </main>
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Blood-Libs</strong>: pure Blood (<span class="mono">caps: []</span>, 0 unsafe, freestanding <span class="mono">wasm32-unknown-unknown</span>) libraries.
+        <br>Updated 2027-01-01. Package license: MIT.
+      </div>
+      <div class="footer-links">
+        <a href="../">Catalog</a>
+        <a href="../benchmarks/" >Benchmarks</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="https://github.com/Blood-Libs" rel="noopener">GitHub Org</a>
+      </div>
+    </div>
+  </footer>
+  <script src="./app.js" defer></script>
+</body>
+</html>

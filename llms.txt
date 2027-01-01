@@ -1,0 +1,28 @@
+# html5 (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WHATWG HTML5 tokenizer, tree builder, DOM arena, serializer, and CSS selector matcher
+
+- Version: v0.1.0
+- Package name: html5
+- Install: `blood pkg add github:Blood-Libs/html5@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/html5
+- Docs: https://blood-libs.github.io/html5/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.908 ms vs Rust 2.546 ms (2.81x Rust/Blood)
+- WASM32: Blood 2.040 ms vs Rust 3.733 ms
+- Native ELF: Blood 349.8 KiB vs Rust 1165.4 KiB (-70%)
+- Peak RSS: Blood 2232 KiB vs Rust 3384 KiB (-34%)
+
+## Modules (7 source files, 8598 LOC, 15 pub fn)
+- `dom.blood` (1008 LOC, 0 pub fn, 8 pub types)
+- `entities.blood` (300 LOC, 4 pub fn, 2 pub types)
+- `selector.blood` (1090 LOC, 0 pub fn, 8 pub types)
+- `serialize.blood` (236 LOC, 4 pub fn, 0 pub types)
+- `tables.blood` (402 LOC, 0 pub fn, 0 pub types)
+- `tokenizer.blood` (1421 LOC, 1 pub fn, 5 pub types)
+- `tree_builder.blood` (3027 LOC, 6 pub fn, 0 pub types)
